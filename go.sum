@@ -1,5 +1,7 @@
 github.com/godbus/dbus/v5 v5.2.2 h1:TUR3TgtSVDmjiXOgAAyaZbYmIeP3DPkld3jgKGV8mXQ=
 github.com/godbus/dbus/v5 v5.2.2/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
+github.com/mirkobrombin/atomloops v0.2.10-0.20261124173743-7a06152b95de h1:PEyH5/hnvXsELuZ4Nxrh5jSIoRD4nT3326VLjPImGcg=
+github.com/mirkobrombin/atomloops v0.2.10-0.20261124173743-7a06152b95de/go.mod h1:18MprTBFQSIFeYCnzhsK7grT9e3E7Yxao1gE+mG4bgY=
 github.com/singularityos-lab/sinty-accounts v0.0.0-20261017205635-38acc56cd856 h1:wSvWy2J/fBW1RezXaqcvEwDA3PIk2ojrpl4NZ1ByJ9o=
 github.com/singularityos-lab/sinty-accounts v0.0.0-20261017205635-38acc56cd856/go.mod h1:juOawenaDVWuVQ3UiPHg3g32/wR1F1w9W7demIbq2vk=
 golang.org/x/sys v0.41.0 h1:Ivj+2Cp/ylzLiEU89QhWblYnOE9zerudt9Ftecq2C6k=

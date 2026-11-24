@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/singularityos-lab/sinty-logind/internal/config"
@@ -130,5 +131,34 @@ func TestUnknownUser(t *testing.T) {
 	r := call(t, conn, map[string]interface{}{"type": "create_session", "username": "nobody-here"})
 	if r.Type != "error" {
 		t.Fatalf("unknown user: %+v", r)
+	}
+}
+
+type failures struct {
+	mu    sync.Mutex
+	names []string
+}
+
+func (f *failures) SessionStarted(string, uint32, string, int, string, int) {}
+func (f *failures) SessionEnded(string)                                     {}
+func (f *failures) AuthFailed(name string) {
+	f.mu.Lock()
+	f.names = append(f.names, name)
+	f.mu.Unlock()
+}
+
+func TestFailedLoginIsReported(t *testing.T) {
+	m, conn := dial(t)
+	seen := &failures{}
+	m.tracker = seen
+	call(t, conn, map[string]interface{}{"type": "create_session", "username": "prova"})
+	call(t, conn, map[string]interface{}{"type": "post_auth_message_response", "response": "000000"})
+	call(t, conn, map[string]interface{}{"type": "create_session", "username": "prova"})
+	call(t, conn, map[string]interface{}{"type": "post_auth_message_response", "response": "246810"})
+	call(t, conn, map[string]interface{}{"type": "create_session", "username": ""})
+	seen.mu.Lock()
+	defer seen.mu.Unlock()
+	if len(seen.names) != 1 || seen.names[0] != "prova" {
+		t.Fatalf("reported failures %v", seen.names)
 	}
 }

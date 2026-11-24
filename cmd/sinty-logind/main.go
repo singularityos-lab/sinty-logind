@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/mirkobrombin/atomloops/sealedlog"
 	"github.com/singularityos-lab/sinty-accounts/accounts"
 
 	"github.com/singularityos-lab/sinty-logind/internal/config"
@@ -37,8 +38,11 @@ func main() {
 		os.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/run/dbus/system_bus_socket")
 	}
 
+	sealed, _ := sealedlog.Open("logind")
+	sealed.Log("start")
 	cfg, err := config.Load(*configPath)
 	if err != nil {
+		sealed.Log("fail", 1)
 		log.Fatalf("reading %s: %v", *configPath, err)
 	}
 	var service *login1.Service
@@ -53,6 +57,7 @@ func main() {
 		time.Sleep(time.Second)
 	}
 	log.Print("serving org.freedesktop.login1")
+	sealed.Log("ready")
 	if *serveAccounts {
 		serveUsers(service.Conn(), *interfaces)
 	}
@@ -75,7 +80,8 @@ func main() {
 	if err := os.MkdirAll(filepath.Dir(socket), 0o755); err != nil {
 		log.Fatal(err)
 	}
-	if err := greet.New(cfg, socket, service).Run(); err != nil {
+	if err := greet.New(cfg, socket, newSealedTracker(service, sealed)).Run(); err != nil {
+		sealed.Log("fail", 2)
 		log.Fatal(err)
 	}
 }

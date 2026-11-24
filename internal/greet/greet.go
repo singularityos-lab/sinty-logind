@@ -34,6 +34,10 @@ type Tracker interface {
 	SessionEnded(id string)
 }
 
+type AuthTracker interface {
+	AuthFailed(name string)
+}
+
 // Manager runs the greeter, authenticates and starts sessions.
 type Manager struct {
 	cfg     *config.Config
@@ -513,6 +517,7 @@ func (m *Manager) serve(conn *net.UnixConn) {
 			current = startAuth(req.Username)
 			resp = current.next()
 			if resp.Type == "error" {
+				m.authFailed(resp, req.Username)
 				current = nil
 			}
 		case "post_auth_message_response":
@@ -523,6 +528,7 @@ func (m *Manager) serve(conn *net.UnixConn) {
 			current.answers <- req.Response
 			resp = current.next()
 			if resp.Type == "error" {
+				m.authFailed(resp, current.user)
 				current = nil
 			}
 		case "start_session":
@@ -555,6 +561,15 @@ func (m *Manager) serve(conn *net.UnixConn) {
 		if err := write(conn, resp); err != nil {
 			return
 		}
+	}
+}
+
+func (m *Manager) authFailed(resp response, name string) {
+	if resp.ErrorType != "auth_error" {
+		return
+	}
+	if t, ok := m.tracker.(AuthTracker); ok {
+		t.AuthFailed(name)
 	}
 }
 
