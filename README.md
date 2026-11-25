@@ -39,6 +39,11 @@ compositor, the greeter and the desktop all ask the same process.
 - **`org.freedesktop.Accounts`**, the users and their settings, served from
   this process by the [sinty-accounts](https://github.com/singularityos-lab/sinty-accounts)
   package, so one daemon answers for users and their sessions.
+- **`org.freedesktop.RealtimeKit1`**, so audio servers and the compositor can
+  raise their own threads. Only threads of a user with a session qualify,
+  real-time priority stops at 20 and needs `RLIMIT_RTTIME` of at most
+  200 ms, nice levels stop at -15, and the priority never passes to child
+  processes.
 
 Callers are authorized by uid: power actions are open to root, human users
 and the greeter; session methods to the session's own user and root.

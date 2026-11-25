@@ -18,6 +18,7 @@ import (
 	"github.com/singularityos-lab/sinty-logind/internal/greet"
 	"github.com/singularityos-lab/sinty-logind/internal/login1"
 	"github.com/singularityos-lab/sinty-logind/internal/power"
+	"github.com/singularityos-lab/sinty-logind/internal/rtkit"
 	"github.com/singularityos-lab/sinty-logind/internal/seatd"
 )
 
@@ -60,6 +61,11 @@ func main() {
 	sealed.Log("ready")
 	if *serveAccounts {
 		serveUsers(service.Conn(), *interfaces)
+	}
+	if err := rtkit.New(service.Conn(), service).Export(); err != nil {
+		log.Printf("realtime: %v", err)
+	} else {
+		log.Print("serving org.freedesktop.RealtimeKit1")
 	}
 	gid := -1
 	if g, err := user.LookupGroup("video"); err == nil {

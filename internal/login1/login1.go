@@ -221,6 +221,18 @@ func (s *Service) SessionStarted(id string, uid uint32, name string, leader int,
 	s.conn.Emit(managerPath, managerIface+".SessionNew", id, sess.path())
 }
 
+// HasSession reports whether uid owns a session on the seat.
+func (s *Service) HasSession(uid uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sess := range s.sessions {
+		if sess.UID == uid {
+			return true
+		}
+	}
+	return false
+}
+
 // SessionEnded forgets a session and closes its devices.
 func (s *Service) SessionEnded(id string) {
 	s.mu.Lock()
