@@ -19,6 +19,43 @@ fn shownGrant(grant Grant, what String, value String) String {
     " " + what + "(" + format.I64(grant.Thread) + "," + value + ") granted\n"
 }
 
+// Runs one line of the script and returns what it comes to.
+fn realtimeStep(&decider Realtime, line String, sessions texts.List) String {
+    const now u64 = 5000000
+    const fields = texts.Fields(line)
+    const caller = u32.From(numberAt(fields, 1)) else {
+        return ""
+    }
+    const process = numberAt(fields, 2)
+    const thread = numberAt(fields, 3)
+    if fields.At(0) == "rt" {
+        const priority = u32.From(numberAt(fields, 4)) else {
+            return ""
+        }
+        const grant = decider.ForRealtime(caller, process, thread, priority, sessions, now)
+        return shownGrant(grant, "realtime", fields.At(4))
+    }
+    if fields.At(0) == "nice" {
+        const wanted = parse.I64(fields.At(4)) else {
+            return ""
+        }
+        const nice = i32.From(wanted) else {
+            return ""
+        }
+        const grant = decider.ForNice(caller, process, thread, nice, sessions, now)
+        return shownGrant(grant, "nice", fields.At(4))
+    }
+    var granted = 0
+    var round u64 = 0
+    while round < numberAt(fields, 4) {
+        round += 1
+        if decider.ForNice(caller, process, thread, 0, sessions, now).Refusal == "" {
+            granted += 1
+        }
+    }
+    " granted " + format.I32(granted) + "\n"
+}
+
 test "requests for a higher priority are decided as the reference decides" {
     const proc = configured("LOGIN_PROC")
     if proc == "" return
@@ -34,48 +71,12 @@ test "requests for a higher priority are decided as the reference decides" {
     sessions.Append("1000")
     sessions.Append("1002")
     var decider = NewRealtime(proc)
-    const now u64 = 5000000
     var out = ""
     const lines = texts.Split(texts.Trim(script), 10)
     var index = 0
     while index < lines.Len() {
-        const line = lines.At(index)
+        out += lines.At(index) + ":" + realtimeStep(&decider, lines.At(index), sessions)
         index += 1
-        const fields = texts.Fields(line)
-        const caller = u32.From(numberAt(fields, 1)) else {
-            continue
-        }
-        const process = numberAt(fields, 2)
-        const thread = numberAt(fields, 3)
-        out += line + ":"
-        if fields.At(0) == "rt" {
-            const priority = u32.From(numberAt(fields, 4)) else {
-                continue
-            }
-            const grant = decider.ForRealtime(caller, process, thread, priority, sessions, now)
-            out += shownGrant(grant, "realtime", fields.At(4))
-        }
-        if fields.At(0) == "nice" {
-            const wanted = parse.I64(fields.At(4)) else {
-                continue
-            }
-            const nice = i32.From(wanted) else {
-                continue
-            }
-            const grant = decider.ForNice(caller, process, thread, nice, sessions, now)
-            out += shownGrant(grant, "nice", fields.At(4))
-        }
-        if fields.At(0) == "burst" {
-            var granted = 0
-            var round u64 = 0
-            while round < numberAt(fields, 4) {
-                round += 1
-                if decider.ForNice(caller, process, thread, 0, sessions, now).Refusal == "" {
-                    granted += 1
-                }
-            }
-            out += " granted " + format.I32(granted) + "\n"
-        }
     }
     const stage = configured("LOGIN_STAGE")
     if stage != "" {
