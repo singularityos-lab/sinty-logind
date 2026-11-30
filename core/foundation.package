@@ -7,3 +7,6 @@ test_source tests
 dependency linux ^0.1.19 registry foundation
 dependency sysfiles ^0.1.3 registry foundation
 dependency texts ^0.1.2 registry foundation
+native_source native/login.c target linux
+native_link pam target linux
+foreign c login-native 1.0.0 path native abi c/v1

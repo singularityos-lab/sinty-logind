@@ -1,0 +1,9 @@
+package sinty.login
+
+extern c fn vtCurrentNative() i32 as login_vt_current
+
+// Returns the terminal the screen shows, or -1 when the machine has
+// none.
+fn CurrentVT() i32 {
+    vtCurrentNative()
+}
