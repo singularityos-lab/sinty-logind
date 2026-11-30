@@ -21,6 +21,7 @@ extern c fn writeAttributeNative(path String, value String, &stage i32) i32 as l
 extern c fn attributeOpenNative(path String) i32 as login_attribute_open
 extern c fn attributeRereadNative(descriptor i32) void as login_attribute_reread
 extern c fn ignorePipeNative() void as login_ignore_pipe
+extern c fn makeDirectoryNative(path String, mode u32) i32 as login_make_directory
 extern c fn chownNative(path String, user i64, group i64) i32 as login_chown
 extern c fn listenNative(
     path String,
@@ -236,4 +237,10 @@ fn RereadAttribute(descriptor i32) void {
 // process. Programs started later get the default back.
 fn IgnoreBrokenPipes() void {
     ignorePipeNative()
+}
+
+// Makes a directory with a mode. Returns 0, or the error number of the
+// kernel.
+fn MakeDirectory(path String, mode u32) i32 {
+    makeDirectoryNative(path, mode)
 }

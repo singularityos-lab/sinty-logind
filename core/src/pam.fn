@@ -166,10 +166,26 @@ struct Transaction {
         writeFrame(self.answers, 0, "")
     }
 
+    // Returns the descriptor what PAM says arrives on, to wait on it, or
+    // -1 once the authentication wound up.
+    fn Prompts(self) i32 {
+        self.prompts
+    }
+
     // Waits for the authentication to wind up, once `Next` gave `done`
     // or `failed`.
     fn Settle(&self) void {
         pamSettleNative(self.handle)
+        self.closeEnds()
+    }
+
+    fn closeEnds(&self) void {
+        if self.prompts >= 0 {
+            linux.CloseDescriptor(self.prompts)
+        }
+        if self.answers >= 0 {
+            linux.CloseDescriptor(self.answers)
+        }
         self.prompts = -1
         self.answers = -1
     }
@@ -226,10 +242,11 @@ struct Transaction {
     // Ends the transaction.
     fn End(&self) void {
         if self.handle == 0 return
+        // Closing our ends first lets a thread still asking give up, so
+        // waiting for it cannot hang.
+        self.closeEnds()
         pamEndNative(self.handle)
         self.handle = 0
-        self.prompts = -1
-        self.answers = -1
     }
 }
 
@@ -245,6 +262,12 @@ fn Authenticate(user String) Transaction {
 // that starts without a login.
 fn OpenTransaction(user String) Transaction {
     Transaction { handle = pamOpenNative(user) prompts = -1 answers = -1 }
+}
+
+// Returns a transaction that holds nothing, to stand where none was
+// started.
+fn NoTransaction() Transaction {
+    Transaction { handle = 0 prompts = -1 answers = -1 }
 }
 
 // Tells a login that failed for a wrong secret or an unknown user in

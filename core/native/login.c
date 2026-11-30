@@ -318,6 +318,15 @@ int32_t login_write_attribute(const fdn_string *path, const fdn_string *value,
     return code;
 }
 
+/* Makes a directory with a mode. Returns 0, or the error number. */
+int32_t login_make_directory(const fdn_string *path, uint32_t mode) {
+    char name[LOGIN_PATH];
+    if (login_path(path, name, sizeof name) != 0) {
+        return ENAMETOOLONG;
+    }
+    return mkdir(name, (mode_t)mode) == 0 ? 0 : errno;
+}
+
 /* Changes the owner and the group of a file. Returns 0 or the error
  * number. */
 int32_t login_chown(const fdn_string *path, int64_t user, int64_t group) {

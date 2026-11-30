@@ -2,7 +2,6 @@ package sinty.login
 
 import linux
 import std.format
-import std.fs
 import std.text
 import sysfiles
 import texts
@@ -59,6 +58,11 @@ struct SessionGroup {
     }
 }
 
+// Returns a group that was never made, to stand where none is.
+fn NoGroup() SessionGroup {
+    failedGroup("")
+}
+
 fn failedGroup(reason String) SessionGroup {
     SessionGroup { Path = "" Slice = "" Made = false Reason = text.Copy(reason) }
 }
@@ -80,35 +84,39 @@ fn enableControllers(directory String) void {
 }
 
 fn makeGroup(directory String) String {
-    if sysfiles.Exists(directory) return ""
-    const made = fs.CreateDirectory(directory)
-    match made {
-        Ok: ""
-        Err(error): {
-            if sysfiles.Exists(directory) return ""
-            "mkdir " + directory + ": cannot create the directory"
-        }
-    }
+    const code = MakeDirectory(directory, 493)
+    if code == 0 || code == 17 return ""
+    "mkdir " + directory + ": " + linux.ErrorText(code)
 }
 
 fn handOver(path String, user u32, group u32) String {
-    const done = linux.ChangeOwner(path, i64.From(user), i64.From(group))
-    match done {
-        Ok: ""
-        Err(error): "chown " + path + ": " + linux.Describe(error)
-    }
+    const code = ChangeOwner(path, user, group)
+    if code == 0 return ""
+    "chown " + path + ": " + linux.ErrorText(code)
 }
 
 // Makes the control group of a session under the root of the unified
 // hierarchy, `/sys/fs/cgroup` on a running machine.
 fn PrepareGroup(root String, user u32, group u32, id String) SessionGroup {
-    if !sysfiles.Exists(root + "/cgroup.controllers") {
-        return failedGroup("cgroup v2 not mounted: stat " + root + "/cgroup.controllers")
+    const marker = root + "/cgroup.controllers"
+    const mounted = linux.Status(marker)
+    match mounted {
+        Ok(found): {}
+        Err(error): {
+            const reason = linux.ErrorText(linux.ErrorNumber(error))
+            return failedGroup("cgroup v2 not mounted: stat " + marker + ": " + reason)
+        }
     }
     const users = root + "/user.slice"
     const slice = users + "/user-" + format.U32(user) + ".slice"
     const scope = slice + "/session-" + id + ".scope"
-    var failure = makeGroup(users) + makeGroup(slice) + makeGroup(scope)
+    var failure = makeGroup(users)
+    if failure == "" {
+        failure = makeGroup(slice)
+    }
+    if failure == "" {
+        failure = makeGroup(scope)
+    }
     if failure != "" return failedGroup(failure)
     enableControllers(root)
     enableControllers(users)

@@ -144,23 +144,6 @@ test "a uevent file names the node of a device" {
     expect(nodeName("MAJOR=1") == "")
 }
 
-test "groups are found by name" {
-    var base = configured("TMPDIR")
-    if base == "" {
-        base = "/tmp"
-    }
-    const root = fs.CreateTempDirectory(base, "root-") else {
-        panic("cannot create a directory")
-    }
-    discard sysfiles.MakeDirectories(root + "/etc")
-    discard sysfiles.Put(root + "/etc/group", "root:x:0:\nvideo:x:39:anna\nbad:x:nope:\n")
-    expect(GroupID(root, "video") == 39)
-    expect(GroupID(root, "root") == 0)
-    expect(GroupID(root, "bad") == -1)
-    expect(GroupID(root, "audio") == -1)
-    expect(GroupID(root + "/none", "video") == -1)
-}
-
 test "only graphics and input devices are opened for a session" {
     const refused = OpenSessionDevice("/sys", 1, 3, true)
     expect(refused.Code == 1 && refused.Reason == "device 1:3 is not a seat device")

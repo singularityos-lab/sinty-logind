@@ -136,7 +136,7 @@ fn OpenSessionDevice(sys String, major u32, minor u32, active bool) OpenedSessio
     const path = "/dev/" + name
     const status = linux.Status(path) else error {
         const code = linux.ErrorNumber(error)
-        return refusedDevice(code, "stat " + path + ": " + linux.ErrorText(code))
+        return refusedDevice(code, linux.ErrorText(code))
     }
     const found = NumbersOf(path)
     const same = found.Major == major && found.Minor == minor

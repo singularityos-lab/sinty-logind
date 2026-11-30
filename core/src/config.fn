@@ -1,5 +1,6 @@
 package sinty.login
 
+import linux
 import std.fs
 import std.parse
 import std.text
@@ -248,8 +249,13 @@ fn vtNumber(value String, before i32) i32 {
 
 // Reads the configuration file.
 fn LoadConfig(path String) Result<Config, String> {
+    const present = linux.Status(path) else error {
+        return .Err("open " + path + ": " + linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    // Only whether the file is there matters before reading it.
+    discard present
     const content = fs.ReadTextSync(path, 1048576) else {
-        return .Err("open " + path + ": cannot read the file")
+        return .Err("read " + path + ": is a directory")
     }
     .Ok(ParseConfig(content))
 }
