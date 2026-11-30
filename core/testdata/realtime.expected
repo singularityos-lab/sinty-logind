@@ -1,0 +1,32 @@
+rt 1000 40 40 10: realtime(40,10) granted
+rt 1000 40 41 20: realtime(41,20) granted
+rt 1000 40 0 1: realtime(40,1) granted
+rt 1000 40 41 0: denied: priority 0 outside 1..20
+rt 1000 40 41 21: denied: priority 21 outside 1..20
+rt 1000 0 0 5: denied: invalid process or thread
+rt 1000 40 99 5: denied: no such thread in that process
+rt 1000 41 41 5: denied: no such thread in that process
+rt 1001 40 40 5: denied: the thread belongs to another user
+rt 0 40 40 5: realtime(40,5) granted
+rt 1001 50 50 5: denied: only threads of a logged-in user can be raised
+rt 0 50 50 5: denied: only threads of a logged-in user can be raised
+rt 0 60 60 5: denied: only threads of a logged-in user can be raised
+rt 1000 70 70 5: denied: RLIMIT_RTTIME must be set to at most 200000 us
+rt 1000 80 80 5: denied: RLIMIT_RTTIME must be set to at most 200000 us
+rt 1000 90 90 5: failed
+rt 1000 91 91 5: failed
+rt 1000 95 95 5: denied: no such thread in that process
+rt 1000 96 96 5: denied: no such thread in that process
+rt 1002 97 97 3: realtime(97,3) granted
+nice 1000 40 40 -15: nice(40,-15) granted
+nice 1000 40 41 19: nice(41,19) granted
+nice 1000 40 0 0: nice(40,0) granted
+nice 1000 40 40 -16: denied: nice level -16 outside -15..19
+nice 1000 40 40 20: denied: nice level 20 outside -15..19
+nice 1000 70 70 -5: nice(70,-5) granted
+nice 1001 50 50 -5: denied: only threads of a logged-in user can be raised
+nice 0 60 60 -5: denied: only threads of a logged-in user can be raised
+nice 1002 97 0 -1: nice(97,-1) granted
+burst 1002 97 97 30: granted 23
+rt 1002 97 97 3: denied: too many requests
+rt 1000 40 40 10: realtime(40,10) granted

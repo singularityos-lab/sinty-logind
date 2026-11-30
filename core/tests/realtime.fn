@@ -1,0 +1,86 @@
+package sinty.login
+
+import std.format
+import std.fs
+import std.parse
+import sysfiles
+import texts
+
+fn numberAt(fields texts.List, index i32) u64 {
+    const number = parse.U64(fields.At(index)) else {
+        return 0
+    }
+    number
+}
+
+fn shownGrant(grant Grant, what String, value String) String {
+    if grant.Failed return " failed\n"
+    if grant.Refusal != "" return " denied: " + grant.Refusal + "\n"
+    " " + what + "(" + format.I64(grant.Thread) + "," + value + ") granted\n"
+}
+
+test "requests for a higher priority are decided as the reference decides" {
+    const proc = configured("LOGIN_PROC")
+    if proc == "" return
+    const script = fs.ReadTextSync(testdata() + "/realtime.txt", 1048576) else {
+        fail("the script cannot be read")
+        return
+    }
+    const expected = fs.ReadTextSync(testdata() + "/realtime.expected", 1048576) else {
+        fail("the reference cannot be read")
+        return
+    }
+    var sessions = texts.NewList()
+    sessions.Append("1000")
+    sessions.Append("1002")
+    var decider = NewRealtime(proc)
+    const now u64 = 5000000
+    var out = ""
+    const lines = texts.Split(texts.Trim(script), 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        const fields = texts.Fields(line)
+        const caller = u32.From(numberAt(fields, 1)) else {
+            continue
+        }
+        const process = numberAt(fields, 2)
+        const thread = numberAt(fields, 3)
+        out += line + ":"
+        if fields.At(0) == "rt" {
+            const priority = u32.From(numberAt(fields, 4)) else {
+                continue
+            }
+            const grant = decider.ForRealtime(caller, process, thread, priority, sessions, now)
+            out += shownGrant(grant, "realtime", fields.At(4))
+        }
+        if fields.At(0) == "nice" {
+            const wanted = parse.I64(fields.At(4)) else {
+                continue
+            }
+            const nice = i32.From(wanted) else {
+                continue
+            }
+            const grant = decider.ForNice(caller, process, thread, nice, sessions, now)
+            out += shownGrant(grant, "nice", fields.At(4))
+        }
+        if fields.At(0) == "burst" {
+            var granted = 0
+            var round u64 = 0
+            while round < numberAt(fields, 4) {
+                round += 1
+                if decider.ForNice(caller, process, thread, 0, sessions, now).Refusal == "" {
+                    granted += 1
+                }
+            }
+            out += " granted " + format.I32(granted) + "\n"
+        }
+    }
+    const stage = configured("LOGIN_STAGE")
+    if stage != "" {
+        // The copy is only there to look at when the comparison fails.
+        discard sysfiles.WriteAtomic(stage, out, 420)
+    }
+    expect(out == expected)
+}

@@ -1,0 +1,231 @@
+package sinty.login
+
+import std.format
+import std.parse
+import std.text
+import sysfiles
+import texts
+
+// The highest realtime priority a thread is given.
+fn MaxRealtimePriority() u32 {
+    20
+}
+
+// The lowest nice level a thread is given.
+fn MinNiceLevel() i32 {
+    -15
+}
+
+// The longest a realtime thread may run without sleeping, in
+// microseconds, for its process to be trusted with one.
+fn RTTimeUSecMax() u64 {
+    200000
+}
+
+// What `/proc` says about a thread: when it started and whose it is.
+struct threadInfo {
+    start u64
+    user u32
+    found bool
+}
+
+fn noThread() threadInfo {
+    threadInfo { start = 0 user = 0 found = false }
+}
+
+fn readThread(proc String, pid i64, tid i64) threadInfo {
+    const directory = proc + "/" + format.I64(pid) + "/task/" + format.I64(tid)
+    const stat = sysfiles.Trimmed(directory + "/stat")
+    var closed = text.ByteLen(stat)
+    var seen = false
+    while closed > 0 && !seen {
+        closed -= 1
+        seen = texts.ByteAt(stat, closed) == 41
+    }
+    if !seen return noThread()
+    const fields = texts.Fields(texts.Slice(stat, closed + 1, text.ByteLen(stat)))
+    if fields.Len() < 20 return noThread()
+    const start = parse.U64(fields.At(19)) else {
+        return noThread()
+    }
+    const lines = texts.Split(sysfiles.Trimmed(directory + "/status"), 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if !text.StartsWith(line, "Uid:") continue
+        const parts = texts.Fields(texts.Slice(line, 4, text.ByteLen(line)))
+        if parts.Len() == 0 return noThread()
+        const number = parse.U64(parts.At(0)) else {
+            return noThread()
+        }
+        const user = u32.From(number) else {
+            return noThread()
+        }
+        return threadInfo { start = start user = user found = true }
+    }
+    noThread()
+}
+
+// The realtime time limit of a process, and whether it could be read;
+// 0 stands for no limit.
+struct timeLimit {
+    micros u64
+    found bool
+}
+
+fn readTimeLimit(proc String, pid i64) timeLimit {
+    const lines = texts.Split(sysfiles.Trimmed(proc + "/" + format.I64(pid) + "/limits"), 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if !text.StartsWith(line, "Max realtime timeout") continue
+        const fields = texts.Fields(texts.Slice(line, 20, text.ByteLen(line)))
+        if fields.Len() == 0 || fields.At(0) == "unlimited" {
+            return timeLimit { micros = 0 found = true }
+        }
+        const micros = parse.U64(fields.At(0)) else {
+            return timeLimit { micros = 0 found = false }
+        }
+        return timeLimit { micros = micros found = true }
+    }
+    timeLimit { micros = 0 found = false }
+}
+
+// What a request for a higher priority comes to.
+struct Grant {
+    // Holds the process and the thread to raise when the request is
+    // granted.
+    Process i64
+    Thread i64
+    // Says why the request is refused; empty when it is granted.
+    Refusal String
+    // Tells that the refusal is a failure to look, not a denial.
+    Failed bool
+}
+
+fn refused(reason String) Grant {
+    Grant { Process = 0 Thread = 0 Refusal = text.Copy(reason) Failed = false }
+}
+
+// Decides which threads may be raised: the ones of a logged-in user,
+// asked for by that user or by root, and not too many at once.
+struct Realtime {
+    proc String
+    bursts sysfiles.Settings
+
+    fn allow(&self, user u32, now u64) bool {
+        const key = format.U32(user)
+        const times = texts.Fields(self.bursts.Get(key))
+        var kept = texts.NewList()
+        var index = 0
+        while index < times.Len() {
+            const at = parse.U64(times.At(index)) else {
+                index += 1
+                continue
+            }
+            index += 1
+            if now < at + 10000000 {
+                kept.Append(format.U64(at))
+            }
+        }
+        if kept.Len() >= 25 {
+            self.bursts.Set(key, texts.Join(kept, " "))
+            return false
+        }
+        kept.Append(format.U64(now))
+        self.bursts.Set(key, texts.Join(kept, " "))
+        true
+    }
+
+    // Checks a request. `caller` is the user who asks, `sessions` lists
+    // the users who are logged in, as numbers, and `now` is a clock in
+    // microseconds that never goes back.
+    fn check(
+        &self,
+        caller u32,
+        process u64,
+        thread u64,
+        sessions texts.List,
+        now u64
+    ) Grant {
+        const pid = i64.From(process) else {
+            return refused("invalid process or thread")
+        }
+        var tid = pid
+        if thread != 0 {
+            const given = i64.From(thread) else {
+                return refused("invalid process or thread")
+            }
+            tid = given
+        }
+        if pid <= 0 || tid <= 0 return refused("invalid process or thread")
+        const first = readThread(self.proc, pid, tid)
+        if !first.found return refused("no such thread in that process")
+        if caller != 0 && first.user != caller {
+            return refused("the thread belongs to another user")
+        }
+        if first.user == 0 || !sessions.Contains(format.U32(first.user)) {
+            return refused("only threads of a logged-in user can be raised")
+        }
+        if !self.allow(first.user, now) return refused("too many requests")
+        const again = readThread(self.proc, pid, tid)
+        if !again.found || again.start != first.start return refused("the thread went away")
+        Grant { Process = pid Thread = tid Refusal = "" Failed = false }
+    }
+
+    // Decides on a request for a realtime priority.
+    fn ForRealtime(
+        &self,
+        caller u32,
+        process u64,
+        thread u64,
+        priority u32,
+        sessions texts.List,
+        now u64
+    ) Grant {
+        const most = MaxRealtimePriority()
+        if priority < 1 || priority > most {
+            return refused("priority " + format.U32(priority) + " outside 1.." + format.U32(most))
+        }
+        const grant = self.check(caller, process, thread, sessions, now)
+        if grant.Refusal != "" return grant
+        const limit = readTimeLimit(self.proc, grant.Process)
+        if !limit.found {
+            var failed = refused("no realtime timeout in limits")
+            failed.Failed = true
+            return failed
+        }
+        if limit.micros == 0 || limit.micros > RTTimeUSecMax() {
+            const allowed = format.U64(RTTimeUSecMax())
+            return refused("RLIMIT_RTTIME must be set to at most " + allowed + " us")
+        }
+        grant
+    }
+
+    // Decides on a request for a nice level.
+    fn ForNice(
+        &self,
+        caller u32,
+        process u64,
+        thread u64,
+        nice i32,
+        sessions texts.List,
+        now u64
+    ) Grant {
+        const least = MinNiceLevel()
+        if nice < least || nice > 19 {
+            return refused(
+                "nice level " + format.I32(nice) + " outside " + format.I32(least) + "..19"
+            )
+        }
+        self.check(caller, process, thread, sessions, now)
+    }
+}
+
+// Starts deciding with the process table at a path, `/proc` on a
+// running machine.
+fn NewRealtime(proc String) Realtime {
+    Realtime { proc = text.Copy(proc) bursts = sysfiles.NoSettings() }
+}
