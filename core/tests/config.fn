@@ -30,7 +30,7 @@ test "configurations are read as the reference reads them" {
         fail("the configurations cannot be read")
         return
     }
-    const expected = fs.ReadTextSync(testdata() + "/configs.out", 1048576) else {
+    const expected = fs.ReadTextSync(testdata() + "/configs.expected", 1048576) else {
         fail("the reference cannot be read")
         return
     }
