@@ -1,0 +1,269 @@
+package sinty.login
+
+import std.json
+import std.text
+import texts
+
+// What a greeter asks for over its socket.
+struct Request {
+    // Names the request: `create_session`, `post_auth_message_response`,
+    // `start_session` or `cancel_session`.
+    Kind String
+    Username String
+    // Tells that an answer came with the request; a greeter that gives
+    // up on a question sends none.
+    HasResponse bool
+    Response String
+    Command texts.List
+    Environment texts.List
+    // Tells that the message was a well formed request.
+    Valid bool
+}
+
+fn noRequest() Request {
+    Request {
+        Kind = ""
+        Username = ""
+        HasResponse = false
+        Response = ""
+        Command = texts.NewList()
+        Environment = texts.NewList()
+        Valid = false
+    }
+}
+
+// What a member of a request holds, read as the kind it must be.
+struct member {
+    words String
+    list texts.List
+    present bool
+    valid bool
+}
+
+fn textMember(&object json.Object, name String) member {
+    var out = member { words = "" list = texts.NewList() present = false valid = true }
+    const taken = object.Take(name)
+    match taken {
+        None: out
+        Some(value): {
+            match value {
+                Null: out
+                Text(content): {
+                    out.words = content
+                    out.present = true
+                    out
+                }
+                Bool(flag): invalidMember()
+                Number(number): invalidMember()
+                Array(items): invalidMember()
+                Object(fields): invalidMember()
+            }
+        }
+    }
+}
+
+fn invalidMember() member {
+    member { words = "" list = texts.NewList() present = false valid = false }
+}
+
+fn listMember(&object json.Object, name String) member {
+    var out = member { words = "" list = texts.NewList() present = false valid = true }
+    const taken = object.Take(name)
+    match taken {
+        None: out
+        Some(value): {
+            match value {
+                Null: out
+                Array(items): textsOf($items)
+                Text(content): invalidMember()
+                Bool(flag): invalidMember()
+                Number(number): invalidMember()
+                Object(fields): invalidMember()
+            }
+        }
+    }
+}
+
+fn textsOf($items own json.Array) member {
+    var out = member { words = "" list = texts.NewList() present = true valid = true }
+    var held = items
+    var running = true
+    while running {
+        const next = held.PopFront()
+        match next {
+            None: {
+                running = false
+            }
+            Some(value): {
+                const entry = textOf($value)
+                if !entry.valid return invalidMember()
+                out.list.Append(text.Copy(entry.words))
+            }
+        }
+    }
+    out
+}
+
+// A text of a list; null counts as an empty one.
+fn textOf($value json.Value) member {
+    var out = member { words = "" list = texts.NewList() present = true valid = true }
+    match value {
+        Text(content): {
+            out.words = content
+            out
+        }
+        Null: out
+        Bool(flag): invalidMember()
+        Number(number): invalidMember()
+        Array(items): invalidMember()
+        Object(fields): invalidMember()
+    }
+}
+
+// Reads a request from its JSON text.
+fn ParseRequest(content String) Request {
+    const parsed = json.Parse(content) else {
+        return noRequest()
+    }
+    var object = match parsed {
+        Object(fields): fields
+        Null: {
+            return emptyRequest()
+        }
+        Text(words): {
+            return noRequest()
+        }
+        Bool(flag): {
+            return noRequest()
+        }
+        Number(number): {
+            return noRequest()
+        }
+        Array(items): {
+            return noRequest()
+        }
+    }
+    const kind = textMember(&object, "type")
+    const username = textMember(&object, "username")
+    const response = textMember(&object, "response")
+    const command = listMember(&object, "cmd")
+    const environment = listMember(&object, "env")
+    const valid = kind.valid && username.valid && response.valid && command.valid
+    if !valid || !environment.valid return noRequest()
+    Request {
+        Kind = text.Copy(kind.words)
+        Username = text.Copy(username.words)
+        HasResponse = response.present
+        Response = text.Copy(response.words)
+        Command = listOf($command)
+        Environment = listOf($environment)
+        Valid = true
+    }
+}
+
+// Takes the list out of a member.
+fn listOf($held member) texts.List {
+    const member { words list present valid } = held
+    discard words
+    discard present
+    discard valid
+    list
+}
+
+// A request that says nothing, which a JSON `null` stands for.
+fn emptyRequest() Request {
+    var out = noRequest()
+    out.Valid = true
+    out
+}
+
+// Returns the answer that tells a request went through.
+fn SuccessReply() String {
+    "{\"type\":\"success\"}"
+}
+
+// Returns the answer that tells a request failed; the kind is `error`
+// or, for a refused login, `auth_error`.
+fn ErrorReply(kind String, description String) String {
+    var out = "{\"type\":\"error\""
+    if kind != "" {
+        out += ",\"error_type\":" + JSONString(kind)
+    }
+    if description != "" {
+        out += ",\"description\":" + JSONString(description)
+    }
+    out + "}"
+}
+
+// Returns the answer that passes on what the login asks; the kind is
+// `secret`, `visible`, `info` or `error`.
+fn MessageReply(kind String, message String) String {
+    var out = "{\"type\":\"auth_message\""
+    if kind != "" {
+        out += ",\"auth_message_type\":" + JSONString(kind)
+    }
+    if message != "" {
+        out += ",\"auth_message\":" + JSONString(message)
+    }
+    out + "}"
+}
+
+// Writes a text as a JSON string the way Go does: the characters HTML
+// gives a meaning to are written as escapes.
+fn JSONString(value String) String {
+    var out = texts.JSONText(value)
+    out = texts.Replace(out, "<", "\\u003c")
+    out = texts.Replace(out, ">", "\\u003e")
+    out = texts.Replace(out, "&", "\\u0026")
+    out = texts.Replace(out, texts.FromCode(8232), "\\u2028")
+    texts.Replace(out, texts.FromCode(8233), "\\u2029")
+}
+
+// Returns a list with the entry at a position replaced.
+fn withEntry(entries texts.List, position i32, entry String) texts.List {
+    var out = texts.NewList()
+    var index = 0
+    while index < entries.Len() {
+        var kept = entries.At(index)
+        if index == position {
+            kept = text.Copy(entry)
+        }
+        out.Append($kept)
+        index += 1
+    }
+    out
+}
+
+// Joins lists of `NAME=value` entries: a later entry of a name takes
+// the place of the earlier one, and entries without `=` are dropped.
+// Each list is given as lines.
+fn MergeEnvironment(lists texts.List) texts.List {
+    var names = texts.NewList()
+    var entries = texts.NewList()
+    var all = texts.NewList()
+    var index = 0
+    while index < lists.Len() {
+        const lines = texts.Split(lists.At(index), 10)
+        index += 1
+        var position = 0
+        while position < lines.Len() {
+            all.Append(lines.At(position))
+            position += 1
+        }
+    }
+    index = 0
+    while index < all.Len() {
+        const entry = all.At(index)
+        index += 1
+        const halves = texts.Cut(entry, "=")
+        if !halves.Found continue
+        const known = names.Find(halves.Before)
+        if known >= 0 {
+            entries = withEntry(entries, known, entry)
+            continue
+        }
+        names.Append(text.Copy(halves.Before))
+        entries.Append($entry)
+    }
+    entries
+}

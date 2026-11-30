@@ -1,0 +1,30 @@
+type="create_session" username="mirko" response=none cmd=[] env=[]
+type="post_auth_message_response" username="" response="s3cr\"et \\ <tag> & more" cmd=[] env=[]
+type="post_auth_message_response" username="" response=none cmd=[] env=[]
+type="post_auth_message_response" username="" response=none cmd=[] env=[]
+type="start_session" username="" response=none cmd=["sway" "--debug"] env=["A=1" "B=two words"]
+type="start_session" username="" response=none cmd=[] env=[]
+type="cancel_session" username="" response=none cmd=[] env=[]
+type="" username="nobody" response=none cmd=[] env=[]
+invalid
+invalid
+invalid
+type="start_session" username="" response=none cmd=["" "x"] env=[]
+invalid
+type="" username="" response=none cmd=[] env=[]
+invalid
+invalid
+invalid
+type="create_session" username="è 漢字 è 😀" response=none cmd=[] env=[]
+invalid
+{"type":"success"}
+{"type":"error","error_type":"auth_error","description":"Authentication failed"}
+{"type":"error","error_type":"error","description":"no user name"}
+{"type":"error"}
+{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}
+{"type":"auth_message","auth_message_type":"visible","auth_message":"Login \u003cname\u003e \u0026 \"code\":"}
+{"type":"auth_message","auth_message_type":"info"}
+{"type":"auth_message","auth_message":"line one\nline two\ttab é"}
+["HOME=/home/a" "USER=b" "PATH=/usr/bin" "EXTRA=1" "EMPTY=" "=odd"]
+["A=3" "B==x=y"]
+[]

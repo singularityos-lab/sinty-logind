@@ -1,0 +1,8 @@
+success||
+error|auth_error|Authentication failed
+error|error|no user name
+error||
+message|secret|Password:
+message|visible|Login <name> & "code":
+message|info|
+message||line one\nline two	tab é

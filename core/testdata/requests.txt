@@ -1,0 +1,19 @@
+{"type":"create_session","username":"mirko"}
+{"type":"post_auth_message_response","response":"s3cr\"et \\ <tag> & more"}
+{"type":"post_auth_message_response","response":null}
+{"type":"post_auth_message_response"}
+{"type":"start_session","cmd":["sway","--debug"],"env":["A=1","B=two words"]}
+{"type":"start_session","cmd":[],"env":null}
+{"type":"cancel_session","extra":{"nested":[1,2,3]},"username":""}
+{"username":"nobody"}
+{"type":5}
+{"type":"start_session","cmd":["ok",7]}
+{"type":"start_session","cmd":"sway"}
+{"type":"start_session","cmd":[null,"x"]}
+{"type":"create_session","username":["a"]}
+null
+"text"
+[1]
+{broken
+{"type":"create_session","username":"è 漢字 è 😀"}
+

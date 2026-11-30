@@ -1,0 +1,91 @@
+package sinty.login
+
+import std.fs
+import std.text
+import sysfiles
+import texts
+
+fn quotedList(items texts.List) String {
+    var out = "["
+    var index = 0
+    while index < items.Len() {
+        if index > 0 {
+            out += " "
+        }
+        out += texts.Quoted(items.At(index))
+        index += 1
+    }
+    out + "]"
+}
+
+fn shownRequest(line String) String {
+    const request = ParseRequest(line)
+    if !request.Valid return "invalid\n"
+    var answer = "none"
+    if request.HasResponse {
+        answer = texts.Quoted(request.Response)
+    }
+    var out = "type=" + texts.Quoted(request.Kind) + " username=" + texts.Quoted(request.Username)
+    out += " response=" + answer + " cmd=" + quotedList(request.Command)
+    out + " env=" + quotedList(request.Environment) + "\n"
+}
+
+fn shownReply(line String) String {
+    const fields = texts.Split(line, 124)
+    var words = fields.At(2)
+    var index = 3
+    while index < fields.Len() {
+        words += "|" + fields.At(index)
+        index += 1
+    }
+    words = texts.Replace(words, "\\n", "\n")
+    if fields.At(0) == "success" return SuccessReply() + "\n"
+    if fields.At(0) == "error" return ErrorReply(fields.At(1), words) + "\n"
+    MessageReply(fields.At(1), words) + "\n"
+}
+
+fn linesOf(name String) texts.List {
+    const content = fs.ReadTextSync(testdata() + "/" + name, 1048576) else {
+        return texts.NewList()
+    }
+    texts.Split(texts.Slice(content, 0, text.ByteLen(content) - 1), 10)
+}
+
+test "the greeter protocol is read and written as the reference does" {
+    const expected = fs.ReadTextSync(testdata() + "/greet.expected", 1048576) else {
+        fail("the reference cannot be read")
+        return
+    }
+    var out = ""
+    const requests = linesOf("requests.txt")
+    var index = 0
+    while index < requests.Len() {
+        out += shownRequest(requests.At(index))
+        index += 1
+    }
+    const replies = linesOf("replies.txt")
+    index = 0
+    while index < replies.Len() {
+        out += shownReply(replies.At(index))
+        index += 1
+    }
+    const environments = linesOf("environments.txt")
+    index = 0
+    while index < environments.Len() {
+        const parts = texts.Split(environments.At(index), 124)
+        index += 1
+        var lists = texts.NewList()
+        var part = 0
+        while part < parts.Len() {
+            lists.Append(texts.Replace(parts.At(part), "\\n", "\n"))
+            part += 1
+        }
+        out += quotedList(MergeEnvironment(lists)) + "\n"
+    }
+    const stage = configured("LOGIN_STAGE")
+    if stage != "" {
+        // The copy is only there to look at when the comparison fails.
+        discard sysfiles.WriteAtomic(stage, out, 420)
+    }
+    expect(out == expected)
+}
