@@ -111,52 +111,38 @@ fn realtimeXML() String {
     out + "</interface>" + describedTail()
 }
 
-// Returns the signature a method takes, or `-` for a method the
-// interface does not have.
-fn signatureOf(interface String, member String) String {
-    const members = methodsOf(interface)
-    const index = members.Find(member)
-    if index < 0 return "-"
-    signaturesOf(interface).At(index)
-}
-
-fn methodsOf(interface String) texts.List {
+// Lists the methods of an interface with the signatures they take, as
+// `busservice.Exports.Add` reads them.
+fn membersOf(interface String) String {
     if interface == managerInterface() {
-        return texts.Fields(
-            "GetSession GetSessionByPID GetSeat ListSessions ListSeats Reboot PowerOff " +
-            "Halt Suspend Hibernate CanReboot CanPowerOff CanHalt CanSuspend CanHibernate " +
-            "CanHybridSleep CanSuspendThenHibernate Inhibit ListInhibitors"
-        )
+        return "GetSession:s GetSessionByPID:u GetSeat:s ListSessions: " +
+            "ListSeats: Reboot:b PowerOff:b Halt:b Suspend:b Hibernate:b " +
+            "CanReboot: CanPowerOff: CanHalt: CanSuspend: CanHibernate: " +
+            "CanHybridSleep: CanSuspendThenHibernate: Inhibit:ssss " +
+            "ListInhibitors:"
     }
-    if interface == seatInterface() return texts.Fields("SwitchTo ActivateSession")
+    if interface == seatInterface() return "SwitchTo:u ActivateSession:s"
     if interface == sessionInterface() {
-        return texts.Fields(
-            "TakeControl ReleaseControl TakeDevice ReleaseDevice PauseDeviceComplete " +
-            "Activate SetType SetIdleHint SetLockedHint Lock Unlock Terminate SetBrightness"
-        )
+        return "TakeControl:b ReleaseControl: TakeDevice:uu ReleaseDevice:uu " +
+            "PauseDeviceComplete:uu Activate: SetType:s SetIdleHint:b " +
+            "SetLockedHint:b Lock: Unlock: Terminate: SetBrightness:ssu"
     }
     if interface == realtimeName() {
-        return texts.Fields(
-            "MakeThreadRealtime MakeThreadRealtimeWithPID MakeThreadHighPriority " +
-            "MakeThreadHighPriorityWithPID"
-        )
+        return "MakeThreadRealtime:tu MakeThreadRealtimeWithPID:ttu " +
+            "MakeThreadHighPriority:ti MakeThreadHighPriorityWithPID:tti"
     }
-    if interface == introspectable() return texts.Fields("Introspect")
-    if interface == propertiesInterface() return texts.Fields("Get GetAll Set")
-    texts.NewList()
+    if interface == introspectable() return "Introspect:"
+    "Get:ss GetAll:s Set:ssv"
 }
 
-// Lists the signatures of the methods of an interface, in the order of
-// `methodsOf`; `.` stands for none.
-fn signaturesOf(interface String) texts.List {
-    if interface == managerInterface() {
-        return texts.Fields("s u s . . b b b b b . . . . . . . ssss .")
+// Exports an object on each of some interfaces, in the order given.
+fn offer(&table busservice.Exports, path String, interfaces String) void {
+    const listed = texts.Fields(interfaces)
+    var index = 0
+    while index < listed.Len() {
+        table.Add(path, listed.At(index), membersOf(listed.At(index)))
+        index += 1
     }
-    if interface == seatInterface() return texts.Fields("u s")
-    if interface == sessionInterface() return texts.Fields("b . uu uu uu . s b b . . . ssu")
-    if interface == realtimeName() return texts.Fields("tu ttu ti tti")
-    if interface == introspectable() return texts.Fields(".")
-    texts.Fields("ss s ssv")
 }
 
 // The error a call to a property gets: a bare name, as the reference
@@ -202,86 +188,41 @@ methods Service {
         ""
     }
 
-    // Lists the paths of every exported object.
-    fn exported(&self) texts.List {
-        var out = texts.NewList()
-        out.Append(managerPath())
-        out.Append(seatPath())
-        out.Append("/org/freedesktop/login1/session/self")
-        out.Append("/org/freedesktop/login1/session/auto")
+    // Builds the table of every exported object and its interfaces.
+    fn exports(&self) busservice.Exports {
+        var table = busservice.NoExports()
+        const properties = propertiesInterface()
+        offer(&table, managerPath(), managerInterface() + " " + properties +
+            " " + introspectable())
+        offer(&table, seatPath(), seatInterface() + " " + properties)
+        offer(&table, "/org/freedesktop/login1/session/self", sessionInterface())
+        offer(&table, "/org/freedesktop/login1/session/auto", sessionInterface())
         const ids = self.table.IDs()
         var index = 0
         while index < ids.Len() {
-            out.Append(login.SessionPath(ids.At(index)))
+            offer(&table, login.SessionPath(ids.At(index)), sessionInterface() +
+                " " + properties)
             index += 1
         }
         if self.realtimeServed {
-            out.Append(realtimePath())
+            offer(&table, realtimePath(), realtimeName() + " " + properties +
+                " " + introspectable())
         }
         const more = self.accounts.Paths()
         index = 0
         while index < more.Len() {
-            out.Append(more.At(index))
+            offer(&table, more.At(index), introspectable())
             index += 1
         }
-        out
-    }
-
-    // Describes a path nothing is exported at: the next part of every
-    // exported path below it.
-    fn childrenXML(&self, path String) String {
-        var prefix = text.Copy(path)
-        if prefix != "/" {
-            prefix += "/"
-        }
-        const all = self.exported()
-        var names = texts.NewList()
-        var index = 0
-        while index < all.Len() {
-            const object = all.At(index)
-            index += 1
-            if !text.StartsWith(object, prefix) continue
-            const rest = texts.Slice(object, text.ByteLen(prefix), text.ByteLen(object))
-            const name = texts.Split(rest, 47).At(0)
-            if !names.Contains(name) {
-                names.Append(text.Copy(name))
-            }
-        }
-        const sorted = names.Sorted()
-        var out = "<node>"
-        index = 0
-        while index < sorted.Len() {
-            out += "\n\t<node name=\"" + sorted.At(index) + "\"/>"
-            index += 1
-        }
-        out + "\n</node>"
-    }
-
-    // Lists the interfaces an object answers on, besides Peer.
-    fn interfacesOf(&self, kind String) texts.List {
-        if kind == "manager" {
-            return texts.Fields(
-                managerInterface() + " " + propertiesInterface() + " " + introspectable()
-            )
-        }
-        if kind == "seat" return texts.Fields(seatInterface() + " " + propertiesInterface())
-        if kind == "session" {
-            return texts.Fields(sessionInterface() + " " + propertiesInterface())
-        }
-        if kind == "alias" return texts.Fields(sessionInterface())
-        if kind == "realtime" {
-            return texts.Fields(
-                realtimeName() + " " + propertiesInterface() + " " + introspectable()
-            )
-        }
-        texts.Fields(introspectable())
+        table
     }
 
     // Answers a method call the way the reference daemon's bus library
     // routes it.
     fn route(&self, call dbus.Message) void {
-        const interface = text.Copy(call.Interface)
-        if interface == "org.freedesktop.DBus.Peer" {
+        const table = self.exports()
+        const resolved = table.Resolve(call)
+        if resolved.Pings() {
             self.bus.Answer(call, busservice.PeerReply(call, self.bus.ServerID))
             return
         }
@@ -290,41 +231,21 @@ methods Service {
             self.accounts.Call(&self.bus, call)
             return
         }
-        const offered = self.interfacesOf(kind)
-        var chosen = text.Copy(interface)
-        if chosen == "" {
-            chosen = owning(offered, call.Member)
-            if chosen == "" {
-                self.bus.Answer(call, busservice.UnknownMethod(call))
-                return
-            }
-        }
-        if !offered.Contains(chosen) {
-            self.bus.Answer(call, busservice.UnknownInterface(call))
+        if resolved.Lists() {
+            const children = table.Children(call.Path)
+            self.bus.Answer(call, busservice.TextReply(call, children))
             return
         }
-        const signature = signatureOf(chosen, call.Member)
-        if signature == "-" {
-            self.bus.Answer(call, busservice.UnknownMethod(call))
+        if !resolved.Reaches() {
+            self.bus.Answer(call, resolved.Refusal(call))
             return
         }
-        var wanted = text.Copy(signature)
-        if wanted == "." {
-            wanted = ""
-        }
-        if call.Signature != wanted {
-            self.bus.Answer(call, busservice.InvalidArguments(call))
-            return
-        }
-        self.dispatch(call, kind, chosen)
+        self.dispatch(call, kind, resolved.Interface)
     }
 
     fn dispatch(&self, call dbus.Message, kind String, interface String) void {
         if interface == introspectable() {
-            var description = self.childrenXML(call.Path)
-            if kind == "manager" {
-                description = managerXML()
-            }
+            var description = managerXML()
             if kind == "realtime" {
                 description = realtimeXML()
             }
@@ -393,15 +314,4 @@ methods Service {
             None: propertyError(call, "PropertyNotFound")
         }
     }
-}
-
-// Returns the interface among some that has a method, or nothing.
-fn owning(interfaces texts.List, member String) String {
-    var index = 0
-    while index < interfaces.Len() {
-        const interface = interfaces.At(index)
-        index += 1
-        if methodsOf(interface).Contains(member) return text.Copy(interface)
-    }
-    ""
 }
