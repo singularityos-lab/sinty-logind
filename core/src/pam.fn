@@ -1,0 +1,254 @@
+package sinty.login
+
+import linux
+import std.bytes
+import std.text
+import texts
+
+extern c fn pamAuthenticateNative(
+    user String,
+    &prompts i32,
+    &answers i32
+) u64 as login_pam_authenticate
+extern c fn pamSettleNative(transaction u64) void as login_pam_settle
+extern c fn pamOpenNative(user String) u64 as login_pam_open
+extern c fn pamStepNative(transaction u64, step i32, argument String) i32 as login_pam_step
+extern c fn pamErrorNative(transaction u64) String as login_pam_error
+extern c fn pamEnvironmentNative(transaction u64) String as login_pam_environment
+extern c fn pamEndNative(transaction u64) void as login_pam_end
+
+// What PAM says while a user is being authenticated.
+struct Prompt {
+    // Tells what the text is: `secret` for a question whose answer must
+    // not show, `visible` for one whose answer may, `info` and `error`
+    // for something to tell the user, `done` when the user is
+    // authenticated, `failed` when not.
+    Kind String
+    // Holds the question or the message; for `failed`, what PAM said.
+    Text String
+    // Holds the status of PAM for `failed`.
+    Code i32
+}
+
+fn readExactly(descriptor i32, count u64) Option<own bytes.Bytes> {
+    const opened = bytes.NewBuilder(count + 1) else {
+        return .None
+    }
+    var builder = opened
+    var got u64 = 0
+    while got < count {
+        const part = linux.ReadSome(descriptor, count - got) else {
+            return .None
+        }
+        const size = part.Len() else {
+            return .None
+        }
+        if size == 0 return .None
+        // The builder was made for `count` bytes.
+        discard builder.Write(part)
+        got += size
+    }
+    const whole = builder.Finish() else {
+        return .None
+    }
+    .Some(whole)
+}
+
+// Returns the number four bytes hold, low byte first.
+fn frameLength(header bytes.Bytes, from u64) u64 {
+    var value u64 = 0
+    var index u64 = 4
+    while index > 0 {
+        index -= 1
+        const byte = header.At(from + index) else {
+            return 0
+        }
+        value = value * 256 + byte
+    }
+    value
+}
+
+fn writeFrame(descriptor i32, kind u64, words String) bool {
+    const size = text.ByteLen(words)
+    const opened = bytes.NewBuilder(size + 5) else {
+        return false
+    }
+    var builder = opened
+    // The builder was made for the header and the text.
+    discard builder.WriteByte(kind)
+    var rest = size
+    var count = 0
+    while count < 4 {
+        // See above.
+        discard builder.WriteByte(rest % 256)
+        rest = rest / 256
+        count += 1
+    }
+    // See above.
+    discard builder.Write(bytes.FromText(words))
+    const data = builder.Finish() else {
+        return false
+    }
+    var sent u64 = 0
+    while sent < size + 5 {
+        const left = data.Slice(sent, size + 5) else {
+            return false
+        }
+        const written = linux.WriteSome(descriptor, left) else {
+            return false
+        }
+        if written == 0 return false
+        sent += written
+    }
+    true
+}
+
+// A conversation with PAM about one user, from the login to the end of
+// the session. It belongs to the process that opens the session.
+struct Transaction {
+    handle u64
+    prompts i32
+    answers i32
+
+    // Reports whether the transaction could be started.
+    fn Started(self) bool {
+        self.handle != 0
+    }
+
+    // Waits for what PAM says next while it authenticates the user.
+    fn Next(self) Prompt {
+        const failed = Prompt { Kind = "failed" Text = "the login broke off" Code = 4 }
+        if self.prompts < 0 return failed
+        const head = readExactly(self.prompts, 5)
+        const header = match head {
+            None: {
+                return failed
+            }
+            Some(found): found
+        }
+        const kind = header.At(0) else {
+            return failed
+        }
+        const length = frameLength(header, 1)
+        var words = ""
+        if length > 0 {
+            const body = readExactly(self.prompts, length)
+            match body {
+                None: {
+                    return failed
+                }
+                Some(data): {
+                    const read = data.Text() else {
+                        return failed
+                    }
+                    words = read
+                }
+            }
+        }
+        if kind == 0 return Prompt { Kind = "done" Text = "" Code = 0 }
+        if kind == 1 return Prompt { Kind = "secret" Text = words Code = 0 }
+        if kind == 2 return Prompt { Kind = "visible" Text = words Code = 0 }
+        if kind == 3 return Prompt { Kind = "error" Text = words Code = 0 }
+        if kind == 4 return Prompt { Kind = "info" Text = words Code = 0 }
+        const halves = texts.Cut(words, " ")
+        const code = wholeOf(halves.Before)
+        Prompt { Kind = "failed" Text = text.Copy(halves.After) Code = code }
+    }
+
+    // Answers what PAM asked.
+    fn Answer(self, words String) bool {
+        writeFrame(self.answers, 1, words)
+    }
+
+    // Tells PAM the user gives no answer.
+    fn GiveUp(self) bool {
+        writeFrame(self.answers, 0, "")
+    }
+
+    // Waits for the authentication to wind up, once `Next` gave `done`
+    // or `failed`.
+    fn Settle(&self) void {
+        pamSettleNative(self.handle)
+        self.prompts = -1
+        self.answers = -1
+    }
+
+    // Gives up on an authentication that is still asking, and ends the
+    // transaction.
+    fn Abandon(&self) void {
+        var asking = self.prompts >= 0
+        while asking {
+            // A thread that already ended reads nothing more.
+            discard self.GiveUp()
+            const said = self.Next()
+            asking = said.Kind != "done" && said.Kind != "failed"
+        }
+        self.End()
+    }
+
+    // Sets a variable in the environment of the session. Returns the
+    // status of PAM, 0 when it went well.
+    fn PutEnv(self, name String, value String) i32 {
+        pamStepNative(self.handle, 1, name + "=" + value)
+    }
+
+    // Establishes the credentials of the user.
+    fn Establish(self) i32 {
+        pamStepNative(self.handle, 2, "")
+    }
+
+    // Deletes the credentials of the user.
+    fn Delete(self) i32 {
+        pamStepNative(self.handle, 3, "")
+    }
+
+    // Opens the session.
+    fn OpenSession(self) i32 {
+        pamStepNative(self.handle, 4, "")
+    }
+
+    // Closes the session.
+    fn CloseSession(self) i32 {
+        pamStepNative(self.handle, 5, "")
+    }
+
+    // Returns what PAM says about its last status.
+    fn Reason(self) String {
+        pamErrorNative(self.handle)
+    }
+
+    // Returns the environment PAM built for the session, a line each.
+    fn Environment(self) String {
+        texts.Trim(pamEnvironmentNative(self.handle))
+    }
+
+    // Ends the transaction.
+    fn End(&self) void {
+        if self.handle == 0 return
+        pamEndNative(self.handle)
+        self.handle = 0
+        self.prompts = -1
+        self.answers = -1
+    }
+}
+
+// Starts authenticating a user. What PAM asks comes through `Next`.
+fn Authenticate(user String) Transaction {
+    var prompts i32 = -1
+    var answers i32 = -1
+    const handle = pamAuthenticateNative(user, &prompts, &answers)
+    Transaction { handle = handle prompts = prompts answers = answers }
+}
+
+// Starts a transaction for a user nobody is asked about, for a session
+// that starts without a login.
+fn OpenTransaction(user String) Transaction {
+    Transaction { handle = pamOpenNative(user) prompts = -1 answers = -1 }
+}
+
+// Tells a login that failed for a wrong secret or an unknown user in
+// the words a greeter shows, and any other failure in the words of PAM.
+fn LoginFailure(code i32, reason String) String {
+    if code == 7 || code == 9 || code == 10 return "Authentication failed"
+    text.Copy(reason)
+}
