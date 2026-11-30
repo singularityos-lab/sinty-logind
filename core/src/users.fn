@@ -1,0 +1,103 @@
+package sinty.login
+
+import std.fs
+import std.parse
+import std.text
+import texts
+
+// A user of the machine, as `/etc/passwd` and `/etc/group` know it.
+struct Account {
+    Name String
+    UID u32
+    GID u32
+    Home String
+    Shell String
+    // Lists the groups the user belongs to as numbers with a space
+    // between them, the one of `/etc/passwd` first.
+    Groups String
+    // Tells that the user exists.
+    Found bool
+}
+
+fn noAccount() Account {
+    Account { Name = "" UID = 0 GID = 0 Home = "" Shell = "" Groups = "" Found = false }
+}
+
+fn smallNumber(value String) i64 {
+    const number = parse.U64(value) else {
+        return -1
+    }
+    if number > 4294967295 return -1
+    const fit = i64.From(number) else {
+        return -1
+    }
+    fit
+}
+
+// Lists the groups that name a user among their members, as numbers,
+// leaving out one group.
+fn memberships(root String, name String, primary String) texts.List {
+    var out = texts.NewList()
+    const content = fs.ReadTextSync(root + "/etc/group", 16777216) else {
+        return out
+    }
+    const lines = texts.Split(content, 10)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Split(lines.At(index), 58)
+        index += 1
+        if fields.Len() < 4 || smallNumber(fields.At(2)) < 0 continue
+        const members = texts.Split(fields.At(3), 44)
+        const listed = members.Contains(name)
+        if !listed || fields.At(2) == primary || out.Contains(fields.At(2)) continue
+        out.Append(fields.At(2))
+    }
+    out
+}
+
+// Finds a user by name in the files under a root; the root of a running
+// machine is empty.
+fn LookupUser(root String, name String) Account {
+    const content = fs.ReadTextSync(root + "/etc/passwd", 16777216) else {
+        return noAccount()
+    }
+    const lines = texts.Split(content, 10)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Split(lines.At(index), 58)
+        index += 1
+        if fields.Len() < 7 || fields.At(0) != name || name == "" continue
+        const uid = u32.From(smallNumber(fields.At(2))) else {
+            return noAccount()
+        }
+        const gid = u32.From(smallNumber(fields.At(3))) else {
+            return noAccount()
+        }
+        var groups = fields.At(3)
+        const more = memberships(root, name, fields.At(3))
+        if more.Len() > 0 {
+            groups += " " + texts.Join(more, " ")
+        }
+        return Account {
+            Name = text.Copy(name)
+            UID = uid
+            GID = gid
+            Home = fields.At(5)
+            Shell = fields.At(6)
+            Groups = groups
+            Found = true
+        }
+    }
+    noAccount()
+}
+
+// Returns the environment every session of a user starts from, a line
+// each.
+fn BaseEnvironment(account Account) String {
+    var shell = text.Copy(account.Shell)
+    if shell == "" {
+        shell = "/bin/sh"
+    }
+    "HOME=" + account.Home + "\nUSER=" + account.Name + "\nLOGNAME=" + account.Name +
+        "\nSHELL=" + shell + "\nPATH=/usr/local/bin:/usr/bin:/bin"
+}

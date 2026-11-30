@@ -1,0 +1,111 @@
+none 7: err
+none 8: err
+bare 7: err
+bare 8: err
+    cgroup.controllers=cpu memory
+    cgroup.procs=
+    cgroup.subtree_control=+memory
+    cgroup.threads=
+    user.slice/
+    user.slice/user-UID.slice/
+    user.slice/user-UID.slice/session-7.scope/
+    user.slice/user-UID.slice/session-8.scope/
+ready 7: /user.slice/user-UID.slice/session-7.scope /user.slice/user-UID.slice
+    cgroup.controllers=cpuset cpu io memory hugetlb pids rdma
+    cgroup.procs=
+    cgroup.subtree_control=+pids
+    cgroup.threads=
+    user.slice/
+    user.slice/cgroup.controllers=cpu memory pids
+    user.slice/cgroup.procs=
+    user.slice/cgroup.subtree_control=+pids
+    user.slice/cgroup.threads=
+    user.slice/user-UID.slice/
+    user.slice/user-UID.slice/app-org.example.A-1.scope/
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.freeze=0
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.procs=
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.threads=
+    user.slice/user-UID.slice/app-org.example.B-2.scope/
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.freeze=0
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.procs=
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.threads=
+    user.slice/user-UID.slice/cgroup.controllers=memory
+    user.slice/user-UID.slice/cgroup.procs=
+    user.slice/user-UID.slice/cgroup.subtree_control=+memory
+    user.slice/user-UID.slice/cgroup.threads=
+    user.slice/user-UID.slice/other.scope/
+    user.slice/user-UID.slice/other.scope/cgroup.procs=
+    user.slice/user-UID.slice/other.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/other.scope/cgroup.threads=
+    user.slice/user-UID.slice/session-7.scope/
+    user.slice/user-UID.slice/session-7.scope/cgroup.procs=
+    user.slice/user-UID.slice/session-7.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/session-7.scope/cgroup.threads=
+    cgroup.controllers=cpuset cpu io memory hugetlb pids rdma
+    cgroup.procs=
+    cgroup.subtree_control=+pids
+    cgroup.threads=
+    user.slice/
+    user.slice/cgroup.controllers=cpu memory pids
+    user.slice/cgroup.procs=
+    user.slice/cgroup.subtree_control=+pids
+    user.slice/cgroup.threads=
+    user.slice/user-UID.slice/
+    user.slice/user-UID.slice/app-org.example.A-1.scope/
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.freeze=0
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.procs=
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.threads=
+    user.slice/user-UID.slice/app-org.example.B-2.scope/
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.freeze=0
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.procs=
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.threads=
+    user.slice/user-UID.slice/cgroup.controllers=memory
+    user.slice/user-UID.slice/cgroup.procs=
+    user.slice/user-UID.slice/cgroup.subtree_control=+memory
+    user.slice/user-UID.slice/cgroup.threads=
+    user.slice/user-UID.slice/other.scope/
+    user.slice/user-UID.slice/other.scope/cgroup.procs=
+    user.slice/user-UID.slice/other.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/other.scope/cgroup.threads=
+    user.slice/user-UID.slice/session-7.scope/
+    user.slice/user-UID.slice/session-7.scope/cgroup.procs=
+    user.slice/user-UID.slice/session-7.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/session-7.scope/cgroup.threads=
+ready 8: err
+    cgroup.controllers=cpuset cpu io memory hugetlb pids rdma
+    cgroup.procs=
+    cgroup.subtree_control=+pids
+    cgroup.threads=
+    user.slice/
+    user.slice/cgroup.controllers=cpu memory pids
+    user.slice/cgroup.procs=
+    user.slice/cgroup.subtree_control=+pids
+    user.slice/cgroup.threads=
+    user.slice/user-UID.slice/
+    user.slice/user-UID.slice/app-org.example.A-1.scope/
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.freeze=0
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.procs=
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/app-org.example.A-1.scope/cgroup.threads=
+    user.slice/user-UID.slice/app-org.example.B-2.scope/
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.freeze=0
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.procs=
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/app-org.example.B-2.scope/cgroup.threads=
+    user.slice/user-UID.slice/cgroup.controllers=memory
+    user.slice/user-UID.slice/cgroup.procs=
+    user.slice/user-UID.slice/cgroup.subtree_control=+memory
+    user.slice/user-UID.slice/cgroup.threads=
+    user.slice/user-UID.slice/other.scope/
+    user.slice/user-UID.slice/other.scope/cgroup.procs=
+    user.slice/user-UID.slice/other.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/other.scope/cgroup.threads=
+    user.slice/user-UID.slice/session-7.scope/
+    user.slice/user-UID.slice/session-7.scope/cgroup.procs=
+    user.slice/user-UID.slice/session-7.scope/cgroup.subtree_control=
+    user.slice/user-UID.slice/session-7.scope/cgroup.threads=
+    user.slice/user-UID.slice/session-8.scope/

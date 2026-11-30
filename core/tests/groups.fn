@@ -1,0 +1,106 @@
+package sinty.login
+
+import linux
+import std.format
+import std.fs
+import std.text
+import sysfiles
+import texts
+
+fn walkTree(root String, below String, &lines texts.List) void {
+    const names = sysfiles.Children(root + below)
+    var index = 0
+    while index < names.Len() {
+        const path = below + "/" + names.At(index)
+        index += 1
+        const status = linux.LinkStatus(root + path) else {
+            continue
+        }
+        const shown = texts.Slice(path, 1, text.ByteLen(path))
+        if status.IsDirectory() {
+            lines.Append(shown + "/")
+            walkTree(root, path, &lines)
+        }
+        if status.IsRegular() {
+            lines.Append(shown + "=" + sysfiles.Trimmed(root + path))
+        }
+    }
+}
+
+fn shownTree(root String) String {
+    var lines = texts.NewList()
+    walkTree(root, "", &lines)
+    const sorted = lines.Sorted()
+    var out = ""
+    var index = 0
+    while index < sorted.Len() {
+        out += "    " + sorted.At(index) + "\n"
+        index += 1
+    }
+    out
+}
+
+test "the control group of a session is made as the reference makes it" {
+    const base = configured("LOGIN_GROUPS")
+    if base == "" return
+    const expected = fs.ReadTextSync(testdata() + "/groups.expected", 1048576) else {
+        fail("the reference cannot be read")
+        return
+    }
+    const owner = linux.Owner(base) else {
+        fail("the fixture is missing")
+        return
+    }
+    var out = ""
+    const scenes = texts.Fields("none bare ready")
+    var scene = 0
+    while scene < scenes.Len() {
+        const name = scenes.At(scene)
+        const root = base + "/" + name
+        scene += 1
+        const ids = texts.Fields("7 8")
+        var index = 0
+        while index < ids.Len() {
+            const id = ids.At(index)
+            index += 1
+            const made = PrepareGroup(root, owner.User, owner.Group, id)
+            if !made.Made {
+                out += name + " " + id + ": err\n"
+                continue
+            }
+            const skip = text.ByteLen(root)
+            out += name + " " + id + ": " + texts.Slice(made.Path, skip, text.ByteLen(made.Path))
+            out += " " + texts.Slice(made.Slice, skip, text.ByteLen(made.Slice)) + "\n"
+            made.Thaw()
+            out += shownTree(root)
+            made.Release()
+            out += shownTree(root)
+        }
+        out += shownTree(root)
+    }
+    out = texts.Replace(out, "user-" + format.U32(owner.User) + ".slice", "user-UID.slice")
+    const stage = configured("LOGIN_STAGE")
+    if stage != "" {
+        // The copy is only there to look at when the comparison fails.
+        discard sysfiles.WriteAtomic(stage, out, 420)
+    }
+    expect(out == expected)
+}
+
+test "users are found with their groups, home and shell" {
+    const base = configured("LOGIN_GROUPS")
+    if base == "" return
+    const mirko = LookupUser(base, "mirko")
+    expect(mirko.Found && mirko.UID == 1000 && mirko.GID == 1000)
+    expect(mirko.Home == "/home/mirko" && mirko.Shell == "/usr/bin/ush")
+    expect(mirko.Groups == "1000 10 39 63")
+    const greeter = LookupUser(base, "greeter")
+    expect(greeter.Found && greeter.UID == 990 && greeter.Groups == "985 39 104")
+    expect(greeter.Shell == "")
+    const base1 = "HOME=/var/lib/greeter\nUSER=greeter\nLOGNAME=greeter\nSHELL=/bin/sh\n"
+    expect(BaseEnvironment(greeter) == base1 + "PATH=/usr/local/bin:/usr/bin:/bin")
+    expect(LookupUser(base, "dup").UID == 1001)
+    expect(!LookupUser(base, "broken").Found && !LookupUser(base, "short").Found)
+    expect(!LookupUser(base, "big").Found && !LookupUser(base, "").Found)
+    expect(!LookupUser(base, "nobody").Found && !LookupUser(base + "/none", "mirko").Found)
+}

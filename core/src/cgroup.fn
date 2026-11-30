@@ -1,0 +1,133 @@
+package sinty.login
+
+import linux
+import std.format
+import std.fs
+import std.text
+import sysfiles
+import texts
+
+// The control group a session runs in: a scope of its own inside the
+// slice of its user, both handed over to the user.
+struct SessionGroup {
+    // Holds the directory of the scope.
+    Path String
+    // Holds the directory of the slice of the user.
+    Slice String
+    // Tells that the group was made; `Reason` says why not.
+    Made bool
+    Reason String
+
+    fn apps(self) texts.List {
+        var out = texts.NewList()
+        const below = sysfiles.Directories(self.Slice)
+        var index = 0
+        while index < below.Len() {
+            if text.StartsWith(below.At(index), "app-") {
+                out.Append(self.Slice + "/" + below.At(index))
+            }
+            index += 1
+        }
+        out
+    }
+
+    // Lets the applications of the user run again when a session ends
+    // while they are frozen.
+    fn Thaw(self) void {
+        const apps = self.apps()
+        var index = 0
+        while index < apps.Len() {
+            // A group that went away needs no thawing.
+            discard sysfiles.Put(apps.At(index) + "/cgroup.freeze", "0")
+            index += 1
+        }
+    }
+
+    // Removes the groups of the session, once nothing runs in them.
+    fn Release(self) void {
+        // A group that still holds a process stays; the kernel keeps it.
+        discard linux.RemoveEmptyDirectory(self.Path)
+        const apps = self.apps()
+        var index = 0
+        while index < apps.Len() {
+            // The same goes for each application.
+            discard linux.RemoveEmptyDirectory(apps.At(index))
+            index += 1
+        }
+        // And for the slice of the user.
+        discard linux.RemoveEmptyDirectory(self.Slice)
+    }
+}
+
+fn failedGroup(reason String) SessionGroup {
+    SessionGroup { Path = "" Slice = "" Made = false Reason = text.Copy(reason) }
+}
+
+// Turns on, for the groups below a directory, the controllers a session
+// is accounted with.
+fn enableControllers(directory String) void {
+    const available = texts.Fields(sysfiles.Trimmed(directory + "/cgroup.controllers"))
+    const wanted = texts.Fields("cpu memory io pids")
+    var index = 0
+    while index < wanted.Len() {
+        if available.Contains(wanted.At(index)) {
+            // A controller the kernel refuses is one the session does
+            // without.
+            discard sysfiles.Put(directory + "/cgroup.subtree_control", "+" + wanted.At(index))
+        }
+        index += 1
+    }
+}
+
+fn makeGroup(directory String) String {
+    if sysfiles.Exists(directory) return ""
+    const made = fs.CreateDirectory(directory)
+    match made {
+        Ok: ""
+        Err(error): {
+            if sysfiles.Exists(directory) return ""
+            "mkdir " + directory + ": cannot create the directory"
+        }
+    }
+}
+
+fn handOver(path String, user u32, group u32) String {
+    const done = linux.ChangeOwner(path, i64.From(user), i64.From(group))
+    match done {
+        Ok: ""
+        Err(error): "chown " + path + ": " + linux.Describe(error)
+    }
+}
+
+// Makes the control group of a session under the root of the unified
+// hierarchy, `/sys/fs/cgroup` on a running machine.
+fn PrepareGroup(root String, user u32, group u32, id String) SessionGroup {
+    if !sysfiles.Exists(root + "/cgroup.controllers") {
+        return failedGroup("cgroup v2 not mounted: stat " + root + "/cgroup.controllers")
+    }
+    const users = root + "/user.slice"
+    const slice = users + "/user-" + format.U32(user) + ".slice"
+    const scope = slice + "/session-" + id + ".scope"
+    var failure = makeGroup(users) + makeGroup(slice) + makeGroup(scope)
+    if failure != "" return failedGroup(failure)
+    enableControllers(root)
+    enableControllers(users)
+    enableControllers(slice)
+    const delegated = texts.Fields("cgroup.procs cgroup.threads cgroup.subtree_control")
+    var directories = texts.NewList()
+    directories.Append(text.Copy(slice))
+    directories.Append(text.Copy(scope))
+    var index = 0
+    while index < directories.Len() && failure == "" {
+        const directory = directories.At(index)
+        index += 1
+        failure = handOver(directory, user, group)
+        var file = 0
+        while file < delegated.Len() && failure == "" {
+            failure = handOver(directory + "/" + delegated.At(file), user, group)
+            file += 1
+        }
+    }
+    if failure != "" return failedGroup(failure)
+    SessionGroup { Path = scope Slice = slice Made = true Reason = "" }
+}
