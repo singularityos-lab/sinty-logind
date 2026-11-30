@@ -71,21 +71,21 @@ struct LoginDevice {
 
     // Gives the device back. Input that was cut off cannot be used
     // again, so it is opened anew and the new descriptor replaces the
-    // old one. Returns 0, or the error number of the kernel.
-    fn Resume(&self, sys String) i32 {
-        if !self.Paused return 0
+    // old one. Returns why it could not come back, or nothing.
+    fn Resume(&self, sys String) String {
+        if !self.Paused return ""
         if self.IsDRM() {
             const code = SetMaster(self.Descriptor, true)
-            if code != 0 return code
+            if code != 0 return linux.ErrorText(code)
             self.Paused = false
-            return 0
+            return ""
         }
         const fresh = OpenSessionDevice(sys, self.Major, self.Minor, true)
-        if fresh.Code != 0 return fresh.Code
+        if fresh.Code != 0 return text.Copy(fresh.Reason)
         linux.CloseDescriptor(self.Descriptor)
         self.Descriptor = fresh.Device.Descriptor
         self.Paused = false
-        0
+        ""
     }
 
     // Lets the device go.
@@ -125,19 +125,27 @@ fn OpenSessionDevice(sys String, major u32, minor u32, active bool) OpenedSessio
         return refusedDevice(1, "device " + numbers + " is not a seat device")
     }
     const uevent = sys + "/dev/char/" + numbers + "/uevent"
-    if !sysfiles.Exists(uevent) return refusedDevice(2, "device " + numbers + " is not there")
-    const name = sysfiles.ReadPlainSettings(uevent).Get("DEVNAME")
-    if name == "" || text.Contains(name, "..") {
-        return refusedDevice(2, "device " + numbers + " has no node")
+    const present = linux.Status(uevent) else error {
+        const code = linux.ErrorNumber(error)
+        return refusedDevice(code, "open " + uevent + ": " + linux.ErrorText(code))
     }
+    // Only whether the file is there matters before reading it.
+    discard present
+    const name = nodeName(sysfiles.Trimmed(uevent))
+    if name == "" return refusedDevice(2, "device " + numbers + " has no node")
     const path = "/dev/" + name
+    const status = linux.Status(path) else error {
+        const code = linux.ErrorNumber(error)
+        return refusedDevice(code, "stat " + path + ": " + linux.ErrorText(code))
+    }
     const found = NumbersOf(path)
-    if found.Major != major || found.Minor != minor {
+    const same = found.Major == major && found.Minor == minor
+    if !status.IsCharacterDevice() || !same {
         return refusedDevice(2, path + " is not device " + numbers)
     }
     const opened = OpenDevice(path, true)
     if opened.Code != 0 {
-        return refusedDevice(opened.Code, path + ": error " + format.I32(opened.Code))
+        return refusedDevice(opened.Code, "open " + path + ": " + linux.ErrorText(opened.Code))
     }
     var device = LoginDevice {
         Major = major
@@ -153,6 +161,37 @@ fn OpenSessionDevice(sys String, major u32, minor u32, active bool) OpenedSessio
         device.Pause()
     }
     OpenedSessionDevice { Device = device Code = 0 Reason = "" }
+}
+
+// Returns the node a uevent file names in its first `DEVNAME` line that
+// has one, cleaned the way a path is, or nothing.
+fn nodeName(uevent String) String {
+    const lines = texts.Split(uevent, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if !text.StartsWith(line, "DEVNAME=") continue
+        const name = texts.Slice(line, 8, text.ByteLen(line))
+        if name == "" || text.Contains(name, "..") continue
+        return cleanPath(name)
+    }
+    ""
+}
+
+// Drops empty and `.` parts of a relative path, as a cleaned path has
+// none.
+fn cleanPath(path String) String {
+    const parts = texts.Split(path, 47)
+    var kept = texts.NewList()
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        if part == "" || part == "." continue
+        kept.Append(text.Copy(part))
+    }
+    texts.Join(kept, "/")
 }
 
 // A device whose state changed, for the signals that tell the session:
@@ -181,6 +220,8 @@ struct Session {
     Controller String
     Idle bool
     Locked bool
+    // Tells what the session last announced in its `Active` property.
+    Shown bool
     devices own collections.Queue<LoginDevice>
 
     // Takes out the device with these numbers.
@@ -297,10 +338,10 @@ fn resumeOne(
     &failures texts.List
 ) void {
     if !device.Paused return
-    const code = device.Resume(sys)
+    const reason = device.Resume(sys)
     const numbers = format.I64(i64.From(device.Major)) + ":" + format.I64(i64.From(device.Minor))
-    if code != 0 {
-        failures.Append("resuming " + numbers + ": error " + format.I32(code))
+    if reason != "" {
+        failures.Append("resuming " + numbers + ": " + reason)
         return
     }
     changes.Enqueue(DeviceChange {
@@ -338,6 +379,7 @@ fn NewSession(
         Controller = ""
         Idle = false
         Locked = false
+        Shown = false
         devices = collections.NewQueue<LoginDevice>()
     }
 }
@@ -356,6 +398,7 @@ struct SessionFacts {
     Controller String
     Idle bool
     Locked bool
+    Shown bool
 }
 
 fn noFacts() SessionFacts {
@@ -372,6 +415,7 @@ fn noFacts() SessionFacts {
         Controller = ""
         Idle = false
         Locked = false
+        Shown = false
     }
 }
 
@@ -389,6 +433,7 @@ fn factsOf(session Session) SessionFacts {
         Controller = text.Copy(session.Controller)
         Idle = session.Idle
         Locked = session.Locked
+        Shown = session.Shown
     }
 }
 
@@ -684,6 +729,27 @@ struct Sessions {
                 None: {}
                 Some(inhibitor): {
                     held = held || (inhibitor.Mode == mode && locks(inhibitor.What, what))
+                    self.inhibitors.Enqueue($inhibitor)
+                }
+            }
+        }
+        held
+    }
+
+    // Reports whether an inhibitor that only delays names something in
+    // its list, read as text: `sleep` is held by `sleep` and by
+    // `handle-sleep-key` alike.
+    fn Delaying(&self, what String) bool {
+        var held = false
+        var left = self.inhibitors.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.inhibitors.Dequeue()
+            match taken {
+                None: {}
+                Some(inhibitor): {
+                    const delays = inhibitor.Mode == "delay"
+                    held = held || (delays && text.Contains(inhibitor.What, what))
                     self.inhibitors.Enqueue($inhibitor)
                 }
             }

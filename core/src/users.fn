@@ -91,6 +91,23 @@ fn LookupUser(root String, name String) Account {
     noAccount()
 }
 
+// Finds the number of a group by name in the files under a root, or
+// returns -1.
+fn GroupID(root String, name String) i64 {
+    const content = fs.ReadTextSync(root + "/etc/group", 16777216) else {
+        return -1
+    }
+    const lines = texts.Split(content, 10)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Split(lines.At(index), 58)
+        index += 1
+        if fields.Len() < 3 || fields.At(0) != name || name == "" continue
+        return smallNumber(fields.At(2))
+    }
+    - 1
+}
+
 // Returns the environment every session of a user starts from, a line
 // each.
 fn BaseEnvironment(account Account) String {

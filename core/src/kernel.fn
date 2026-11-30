@@ -16,6 +16,19 @@ extern c fn inputOpenNative(path String, &descriptor i32) String as login_input_
 extern c fn keyPressNative(descriptor i32, &code u32) i32 as login_key_press
 extern c fn setRealtimeNative(thread i32, priority i32) i32 as login_set_realtime
 extern c fn setNiceNative(thread i32, nice i32) i32 as login_set_nice
+extern c fn vtActivateNative(vt i32, &stage i32) i32 as login_vt_activate
+extern c fn writeAttributeNative(path String, value String, &stage i32) i32 as login_write_attribute
+extern c fn attributeOpenNative(path String) i32 as login_attribute_open
+extern c fn attributeRereadNative(descriptor i32) void as login_attribute_reread
+extern c fn ignorePipeNative() void as login_ignore_pipe
+extern c fn chownNative(path String, user i64, group i64) i32 as login_chown
+extern c fn listenNative(
+    path String,
+    mode u32,
+    group i64,
+    &descriptor i32,
+    &stage i32
+) i32 as login_listen
 
 // Returns the terminal the screen shows, or -1 when the machine has
 // none.
@@ -162,4 +175,65 @@ fn SetRealtime(thread i32, priority i32) i32 {
 // the error number of the kernel.
 fn SetNice(thread i32, nice i32) i32 {
     setNiceNative(thread, nice)
+}
+
+// What a step that can fail in more than one place came to: the error
+// number of the kernel, 0 when it went well, and the step that failed.
+struct Outcome {
+    Code i32
+    // Holds the step that failed, counted from 1; see the function that
+    // returns the outcome.
+    Stage i32
+    // Holds a descriptor the step opened, or -1.
+    Descriptor i32
+}
+
+// Shows another terminal through the console. A failure to open the
+// console is stage 1, a refused switch stage 2.
+fn ActivateVT(vt i32) Outcome {
+    var stage i32 = 0
+    const code = vtActivateNative(vt, &stage)
+    Outcome { Code = code Stage = stage Descriptor = -1 }
+}
+
+// Writes a value to a file from its start, making it when it is missing.
+// A failure to open the file is stage 1, a refused write stage 2.
+fn WriteAttribute(path String, value String) Outcome {
+    var stage i32 = 0
+    const code = writeAttributeNative(path, value, &stage)
+    Outcome { Code = code Stage = stage Descriptor = -1 }
+}
+
+// Hands a file to a user and a group. Returns 0, or the error number of
+// the kernel.
+fn ChangeOwner(path String, user u32, group u32) i32 {
+    chownNative(path, i64.From(user), i64.From(group))
+}
+
+// Listens on a local socket at a path that is made anew, with a mode
+// and, unless `group` is negative, owned by root and that group. The
+// stages are 1 socket, 2 bind, 3 listen, 4 chmod and 5 chown.
+fn ListenAt(path String, mode u32, group i64) Outcome {
+    var descriptor i32 = -1
+    var stage i32 = 0
+    const code = listenNative(path, mode, group, &descriptor, &stage)
+    Outcome { Code = code Stage = stage Descriptor = descriptor }
+}
+
+// Opens a sysfs attribute, such as the terminal on screen, to wait on its
+// changes with an urgent watch. Returns the descriptor, or -1.
+fn OpenAttribute(path String) i32 {
+    attributeOpenNative(path)
+}
+
+// Takes the change an urgent watch woke for, so the next one wakes it
+// again.
+fn RereadAttribute(descriptor i32) void {
+    attributeRereadNative(descriptor)
+}
+
+// Has writes to a peer that went away fail instead of ending the
+// process. Programs started later get the default back.
+fn IgnoreBrokenPipes() void {
+    ignorePipeNative()
 }

@@ -16,7 +16,9 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/sysmacros.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "foundation/library.h"
@@ -26,6 +28,8 @@
 #define LOGIN_DRM_DROP_MASTER 0x641f
 #define LOGIN_HIDIOCREVOKE 0x4004480d
 #define LOGIN_FRAME_LIMIT 65536
+
+static int login_write_all(int fd, const void *data, size_t size);
 
 static int login_path(const fdn_string *path, char *out, size_t size) {
     if (path->length >= size || memchr(path->data, 0, path->length) != NULL) {
@@ -270,6 +274,145 @@ int32_t login_set_nice(int32_t tid, int32_t nice) {
         return errno;
     }
     return setpriority(PRIO_PROCESS, (id_t)tid, nice) == 0 ? 0 : errno;
+}
+
+/* Switches the screen to a terminal through the console, as `chvt` does.
+ * Returns 0 or the error number; `stage` tells which step failed: 1 to
+ * open the console, 2 to switch. */
+int32_t login_vt_activate(int32_t vt, int32_t *stage) {
+    int fd = open("/dev/tty0", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int code = 0;
+    *stage = 1;
+    if (fd < 0) {
+        return errno;
+    }
+    *stage = 2;
+    if (ioctl(fd, VT_ACTIVATE, vt) != 0) {
+        code = errno;
+    }
+    close(fd);
+    return code;
+}
+
+/* ---- files ---- */
+
+/* Writes a text to a file from its start, as a sysfs attribute is
+ * written; a missing file is made with no permissions. Returns 0 or the error number; `stage` is 1 when the file
+ * could not be opened and 2 when the text could not be written. */
+int32_t login_write_attribute(const fdn_string *path, const fdn_string *value,
+                              int32_t *stage) {
+    char name[LOGIN_PATH];
+    int fd;
+    int code;
+    *stage = 1;
+    if (login_path(path, name, sizeof name) != 0) {
+        return ENAMETOOLONG;
+    }
+    fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return errno;
+    }
+    *stage = 2;
+    code = login_write_all(fd, value->data, value->length) == 0 ? 0 : errno;
+    close(fd);
+    return code;
+}
+
+/* Changes the owner and the group of a file. Returns 0 or the error
+ * number. */
+int32_t login_chown(const fdn_string *path, int64_t user, int64_t group) {
+    char name[LOGIN_PATH];
+    if (login_path(path, name, sizeof name) != 0) {
+        return ENAMETOOLONG;
+    }
+    return chown(name, (uid_t)user, (gid_t)group) == 0 ? 0 : errno;
+}
+
+/* Listens on a local stream socket at a path that is replaced, with the
+ * given mode and, unless `group` is negative, owned by root and that
+ * group. Returns 0 with the descriptor, or the error number; `stage`
+ * tells the step that failed: 1 socket, 2 bind, 3 listen, 4 chmod,
+ * 5 chown. A socket that fails after its file was made is removed. */
+int32_t login_listen(const fdn_string *path, uint32_t mode, int64_t group,
+                     int32_t *descriptor, int32_t *stage) {
+    struct sockaddr_un address;
+    int fd;
+    int code;
+    *descriptor = -1;
+    *stage = 1;
+    memset(&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    if (path->length >= sizeof address.sun_path ||
+        memchr(path->data, 0, path->length) != NULL) {
+        return EINVAL;
+    }
+    memcpy(address.sun_path, path->data, path->length);
+    (void)unlink(address.sun_path);
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        return errno;
+    }
+    *stage = 2;
+    if (bind(fd, (struct sockaddr *)&address, sizeof address) != 0) {
+        code = errno;
+        close(fd);
+        return code;
+    }
+    *stage = 3;
+    if (listen(fd, SOMAXCONN) != 0) {
+        code = errno;
+        close(fd);
+        (void)unlink(address.sun_path);
+        return code;
+    }
+    *stage = 4;
+    if (chmod(address.sun_path, (mode_t)mode) != 0) {
+        code = errno;
+        close(fd);
+        (void)unlink(address.sun_path);
+        return code;
+    }
+    *stage = 5;
+    if (group >= 0 && chown(address.sun_path, 0, (gid_t)group) != 0) {
+        code = errno;
+        close(fd);
+        (void)unlink(address.sun_path);
+        return code;
+    }
+    *descriptor = fd;
+    return 0;
+}
+
+/* Opens a sysfs attribute to wait on its changes, and reads it once, as
+ * the kernel reports a change only after a read. Returns the descriptor,
+ * or -1. */
+int32_t login_attribute_open(const fdn_string *path) {
+    char name[LOGIN_PATH];
+    char buffer[64];
+    int fd;
+    if (login_path(path, name, sizeof name) != 0) {
+        return -1;
+    }
+    fd = open(name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    (void)pread(fd, buffer, sizeof buffer, 0);
+    return fd;
+}
+
+/* Reads an attribute opened by `login_attribute_open` again from its
+ * start, which also takes the change that woke the reader. */
+void login_attribute_reread(int32_t fd) {
+    char buffer[64];
+    (void)pread(fd, buffer, sizeof buffer, 0);
+}
+
+/* Has a write to a peer that went away fail instead of ending the
+ * process, as programs that talk to many peers need. Programs it starts
+ * get the default back. */
+void login_ignore_pipe(void) {
+    (void)signal(SIGPIPE, SIG_IGN);
 }
 
 /* ---- PAM ---- */
