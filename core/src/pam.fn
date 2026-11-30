@@ -2,6 +2,7 @@ package sinty.login
 
 import linux
 import std.bytes
+import std.parse
 import std.text
 import texts
 
@@ -151,7 +152,7 @@ struct Transaction {
         if kind == 3 return Prompt { Kind = "error" Text = words Code = 0 }
         if kind == 4 return Prompt { Kind = "info" Text = words Code = 0 }
         const halves = texts.Cut(words, " ")
-        const code = wholeOf(halves.Before)
+        const code = codeOf(text.Copy(halves.Before))
         Prompt { Kind = "failed" Text = text.Copy(halves.After) Code = code }
     }
 
@@ -251,4 +252,15 @@ fn OpenTransaction(user String) Transaction {
 fn LoginFailure(code i32, reason String) String {
     if code == 7 || code == 9 || code == 10 return "Authentication failed"
     text.Copy(reason)
+}
+
+// Reads the number PAM gave a failure, or -1.
+fn codeOf(value String) i32 {
+    const number = parse.I64(value) else {
+        return -1
+    }
+    const fit = i32.From(number) else {
+        return -1
+    }
+    fit
 }

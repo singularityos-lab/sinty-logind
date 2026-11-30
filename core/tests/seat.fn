@@ -1,0 +1,171 @@
+package sinty.login
+
+import linux
+import std.bytes
+import std.fs
+import std.text
+
+// A server of the seat with one client connected to it.
+struct seatBench {
+    server own SeatServer
+    // Holds the side of the connection the client writes on.
+    client i32
+    // Holds the side the server reads.
+    served i32
+}
+
+fn seatBenchAt(place String) own seatBench {
+    const listening = linux.ListenLocal(place) else {
+        panic("cannot listen")
+    }
+    const client = linux.ConnectLocal(place, 1000) else {
+        panic("cannot connect")
+    }
+    const accepted = linux.Accept(listening) else {
+        panic("cannot accept")
+    }
+    linux.CloseDescriptor(listening)
+    var server = NewSeatServer()
+    server.Accept(accepted.Descriptor)
+    own seatBench { server = server client = client served = accepted.Descriptor }
+}
+
+fn seatPlace(name String) String {
+    var base = configured("TMPDIR")
+    if base == "" {
+        base = "/tmp"
+    }
+    const dir = fs.CreateTempDirectory(base, "seat-") else {
+        panic("cannot create a directory")
+    }
+    dir + "/" + name
+}
+
+// Returns the bytes written as pairs of hexadecimal digits.
+fn fromHex(digits String) own bytes.Bytes {
+    const count = text.ByteLen(digits) / 2
+    const opened = bytes.NewBuilder(count) else {
+        panic("cannot build")
+    }
+    var builder = opened
+    var index u64 = 0
+    while index < count {
+        const high = digitValue(digits, index * 2)
+        const low = digitValue(digits, index * 2 + 1)
+        builder.WriteByte(high * 16 + low) else {
+            panic("cannot write a byte")
+        }
+        index += 1
+    }
+    const done = builder.Finish() else {
+        panic("cannot finish")
+    }
+    done
+}
+
+fn digitValue(digits String, at u64) u64 {
+    const code = text.ByteAt(digits, at) else {
+        panic("no digit")
+    }
+    if code >= 97 return code - 87
+    code - 48
+}
+
+// Writes raw bytes from the client, as it would.
+fn writeRaw(descriptor i32, hex String) void {
+    const data = fromHex(hex)
+    const written = linux.WriteSome(descriptor, data) else {
+        panic("cannot write")
+    }
+    discard written
+}
+
+// Reads one whole reply of the server: its opcode and its body.
+struct seatReply {
+    opcode u64
+    body own bytes.Bytes
+    ended bool
+}
+
+fn readReply(descriptor i32) own seatReply {
+    const header = linux.ReadSome(descriptor, 4) else {
+        panic("cannot read")
+    }
+    const size = header.Len() else {
+        panic("cannot measure")
+    }
+    if size == 0 return own seatReply { opcode = 0 body = noBody() ended = true }
+    expect(size == 4)
+    const length = littleNumber(header, 2, 2)
+    var body = noBody()
+    if length > 0 {
+        const read = linux.ReadSome(descriptor, length) else {
+            panic("cannot read the body")
+        }
+        body = read
+    }
+    own seatReply { opcode = littleNumber(header, 0, 2) body = body ended = false }
+}
+
+test "a client is answered as libseat expects, whole messages only" {
+    var bench = seatBenchAt(seatPlace("ping"))
+    expect(send(bench.client, 7, noBody(), -1))
+    expect(bench.server.Readable(bench.served))
+    const pong = readReply(bench.client)
+    expect(pong.opcode == 32775)
+    expect(littleNumber(pong.body, 0, 1) == 0 && !pong.ended)
+
+    writeRaw(bench.client, "07")
+    expect(bench.server.Readable(bench.served))
+    writeRaw(bench.client, "00000007000000")
+    expect(bench.server.Readable(bench.served))
+    expect(readReply(bench.client).opcode == 32775)
+    expect(readReply(bench.client).opcode == 32775)
+}
+
+test "a client that breaks the protocol is dropped and its connection closed" {
+    var bench = seatBenchAt(seatPlace("close"))
+    expect(send(bench.client, 4, numberBody(1), -1))
+    expect(!bench.server.Readable(bench.served))
+    expect(readReply(bench.client).ended)
+    expect(text.Contains(bench.server.Notes.At(0), "invalid close_device message"))
+
+    var other = seatBenchAt(seatPlace("unknown"))
+    expect(send(other.client, 99, noBody(), -1))
+    expect(!other.server.Readable(other.served))
+    expect(text.Contains(other.server.Notes.At(0), "unknown opcode 99"))
+
+    var leaving = seatBenchAt(seatPlace("leaving"))
+    linux.CloseDescriptor(leaving.client)
+    expect(!leaving.server.Readable(leaving.served))
+}
+
+test "a client joins the seat on the terminal on screen, or is refused" {
+    var bench = seatBenchAt(seatPlace("join"))
+    expect(send(bench.client, 1, noBody(), -1))
+    if CurrentVT() == -1 {
+        expect(!bench.server.Readable(bench.served))
+        expect(text.Contains(bench.server.Notes.At(0), "could not join the seat: error 22"))
+        return
+    }
+    expect(bench.server.Readable(bench.served))
+    const opened = readReply(bench.client)
+    expect(opened.opcode == 32769)
+    expect(littleNumber(opened.body, 0, 2) == 6)
+}
+
+test "the numbers and paths of messages are read as the protocol writes them" {
+    const four = numberBody(-5)
+    expect(littleNumber(four, 0, 4) == 0)
+    expect(littleNumber(numberBody(258), 0, 4) == 258)
+    expect(signedOf(4294967291) == -5)
+    expect(signedOf(7) == 7)
+    const path = fromHex("0b002f6465762f6472692f6300")
+    expect(pathOf(path, 10) == "/dev/dri/c")
+    const broken = fromHex("04002f64007800")
+    expect(pathOf(broken, 3) == "")
+    expect(seatKind("/dev/dri/card0") == "drm")
+    expect(seatKind("/dev/input/event3") == "evdev")
+    expect(seatKind("/dev/hidraw1") == "hidraw")
+    expect(seatKind("/dev/sda") == "")
+}

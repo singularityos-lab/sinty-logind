@@ -2,7 +2,7 @@ format foundation.lock/v1
 root sinty.login 1.0.0
 target linux
 foreign c login-native 1.0.0 path native abi c/v1 sha256:50f59f1a607164d2d5fa6f739c742490fad55f129c6299d48437b29c72350786
-package linux 0.1.19 sha256:426cf444964ecbf5c55a6865893a0ad18f78111e8d02ce1bf45a0bb133a8195b registry foundation
+package linux 0.1.20 sha256:f3b523cb89d7cfa29f70f626dd79d50830c8d8a872ba137957da7243cad3d8d4 registry foundation
 package sysfiles 0.1.3 sha256:b4b9aa535a41cacf36d60d1e6e827fbe8881a67cfe8a3039564663af054f248e registry foundation
 package texts 0.1.2 sha256:0a6bb89eceb8f0f68af666a9caba70266777d3f7d764fb7c852836b0d3be95af registry foundation
 edge sinty.login linux

@@ -2,186 +2,345 @@ package sinty.login
 
 import linux
 import std.bytes
+import std.collections
 import std.format
-import std.parse
 import std.text
 import texts
 
-// Rows kept by a key, in the order they were added.
-struct rows {
-    keys texts.List
-    held texts.List
+// Returns the kind of a device a client of the seat may open, from its
+// path: `drm`, `evdev` or `hidraw`, or nothing for any other device.
+fn seatKind(path String) String {
+    if text.StartsWith(path, "/dev/input/event") return "evdev"
+    if text.StartsWith(path, "/dev/dri/") return "drm"
+    if text.StartsWith(path, "/dev/hidraw") return "hidraw"
+    ""
+}
 
-    fn get(self, key String) texts.List {
-        const index = self.keys.Find(key)
-        if index < 0 return texts.NewList()
-        texts.Split(self.held.At(index), 31)
-    }
+// A device a client of the seat opened.
+struct seatDevice {
+    id i32
+    path String
+    kind String
+    descriptor i32
+    // Counts how many times the client opened it.
+    refs i32
+    live bool
 
-    fn has(self, key String) bool {
-        self.keys.Find(key) >= 0
-    }
-
-    fn put(&self, key String, fields texts.List) void {
-        self.forget(key)
-        self.keys.Append(text.Copy(key))
-        self.held.Append(texts.Join(fields, texts.FromCode(31)))
-    }
-
-    // Changes one field of a row, keeping its place.
-    fn set(&self, key String, position i32, value String) void {
-        const index = self.keys.Find(key)
-        if index < 0 return
-        const fields = texts.Split(self.held.At(index), 31)
-        var changed = texts.NewList()
-        var field = 0
-        while field < fields.Len() {
-            var kept = fields.At(field)
-            if field == position {
-                kept = text.Copy(value)
-            }
-            changed.Append($kept)
-            field += 1
+    // Takes the device from its client: a DRM device stops being master
+    // and an input device is cut off, so it reads nothing more.
+    fn deactivate(&self) void {
+        if !self.live return
+        self.live = false
+        if self.kind != "drm" {
+            Revoke(self.descriptor, self.kind == "hidraw")
+            return
         }
-        var all = texts.NewList()
-        var row = 0
-        while row < self.held.Len() {
-            var kept = self.held.At(row)
-            if row == index {
-                kept = texts.Join(changed, texts.FromCode(31))
-            }
-            all.Append($kept)
-            row += 1
-        }
-        self.held = all
+        // A device that went away has no master to drop.
+        discard SetMaster(self.descriptor, false)
     }
 
-    fn forget(&self, key String) void {
-        const index = self.keys.Find(key)
-        if index < 0 return
-        self.keys = self.keys.WithoutAt(index)
-        self.held = self.held.WithoutAt(index)
+    // Gives a DRM device back to its client; an input device stays cut
+    // off. Returns what a log should tell, or nothing.
+    fn activate(&self) String {
+        if self.live || self.kind != "drm" return ""
+        self.live = true
+        if SetMaster(self.descriptor, true) == 0 return ""
+        self.path + ": could not become DRM master"
     }
-}
 
-fn newRows() rows {
-    rows { keys = texts.NewList() held = texts.NewList() }
-}
-
-fn fieldsOf(first String, second String, third String, fourth String) texts.List {
-    var out = texts.NewList()
-    out.Append(text.Copy(first))
-    out.Append(text.Copy(second))
-    out.Append(text.Copy(third))
-    out.Append(text.Copy(fourth))
-    out
-}
-
-fn wholeOf(value String) i32 {
-    const number = parse.I64(value) else {
-        return -1
+    // Takes the device from its client and closes it.
+    fn close(&self) void {
+        self.deactivate()
+        linux.CloseDescriptor(self.descriptor)
     }
-    const fit = i32.From(number) else {
-        return -1
-    }
-    fit
-}
-
-fn hexOf(data bytes.Bytes) String {
-    const digits = "0123456789abcdef"
-    const size = data.Len() else {
-        return ""
-    }
-    var out = ""
-    var index u64 = 0
-    while index < size {
-        const value = data.At(index) else {
-            return out
-        }
-        out += texts.Slice(digits, value / 16, value / 16 + 1)
-        out += texts.Slice(digits, value % 16, value % 16 + 1)
-        index += 1
-    }
-    out
-}
-
-fn hexDigit(code u64) u64 {
-    if code >= 48 && code <= 57 return code - 48
-    code - 87
-}
-
-// Returns the byte at a position of bytes written as hexadecimal digits.
-fn hexByte(hex String, position u64) u64 {
-    hexDigit(texts.ByteAt(hex, position * 2)) * 16 + hexDigit(texts.ByteAt(hex, position * 2 + 1))
-}
-
-// Returns the 16 bit number at a position, low byte first.
-fn hexShort(hex String, position u64) u64 {
-    hexByte(hex, position) + hexByte(hex, position + 1) * 256
-}
-
-// Returns the text bytes written as hexadecimal digits hold, or nothing
-// when they are not UTF-8 or hold a NUL byte.
-fn hexText(hex String, from u64, count u64) String {
-    const opened = bytes.NewBuilder(count + 1) else {
-        return ""
-    }
-    var builder = opened
-    var index u64 = 0
-    while index < count {
-        const value = hexByte(hex, from + index)
-        if value == 0 return ""
-        builder.WriteByte(value) else {
-            return ""
-        }
-        index += 1
-    }
-    const data = builder.Finish() else {
-        return ""
-    }
-    const words = data.Text() else {
-        return ""
-    }
-    words
 }
 
 // The states of a client of the seat.
-fn clientNew() String {
-    "new"
+enum seatState {
+    Fresh
+    Active
+    Pending
+    Disabled
+    Closed
 }
 
-fn clientActive() String {
-    "active"
+fn isActive(state seatState) bool {
+    match state {
+        Active: true
+        Fresh: false
+        Pending: false
+        Disabled: false
+        Closed: false
+    }
 }
 
-fn clientPending() String {
-    "pending-disable"
+fn isPending(state seatState) bool {
+    match state {
+        Pending: true
+        Fresh: false
+        Active: false
+        Disabled: false
+        Closed: false
+    }
 }
 
-fn clientDisabled() String {
-    "disabled"
+fn isClosed(state seatState) bool {
+    match state {
+        Closed: true
+        Fresh: false
+        Active: false
+        Pending: false
+        Disabled: false
+    }
 }
 
-fn clientClosed() String {
-    "closed"
+// Tells whether a client in a state may be given the seat.
+fn mayOpen(state seatState) bool {
+    match state {
+        Fresh: true
+        Disabled: true
+        Active: false
+        Pending: false
+        Closed: false
+    }
+}
+
+// A device a client asked for, once opened: its number and descriptor,
+// or the error number of the kernel in `Code`.
+struct openedDevice {
+    id i32
+    descriptor i32
+    code i32
+}
+
+// A client of the seat, known by the descriptor of its connection.
+struct seatClient {
+    connection i32
+    // Orders the clients that joined the seat by when they did.
+    joined u64
+    session i32
+    state seatState
+    seated bool
+    // Holds the bytes of a message that has not arrived whole.
+    pending own bytes.Bytes
+    devices own collections.Queue<seatDevice>
+
+    // Takes out the device with a number, or the one at a path when the
+    // number is 0.
+    fn takeDevice(&self, id i32, path String) Option<seatDevice> {
+        var found Option<seatDevice> = .None
+        var got = false
+        var left = self.devices.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.devices.Dequeue()
+            match taken {
+                None: {}
+                Some(device): {
+                    const named = id == 0 && device.path == path
+                    const wanted = !got && ((id != 0 && device.id == id) || named)
+                    got = got || wanted
+                    self.settle($device, wanted, &found)
+                }
+            }
+        }
+        found
+    }
+
+    // Hands a device out through `found`, or puts it back.
+    fn settle(&self, $device seatDevice, out bool, &found Option<seatDevice>) void {
+        if out {
+            found = .Some(device)
+            return
+        }
+        self.devices.Enqueue($device)
+    }
+
+    // Returns the number the next device gets: one past the highest.
+    fn nextDevice(&self) i32 {
+        var highest = 0
+        var left = self.devices.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.devices.Dequeue()
+            match taken {
+                None: {}
+                Some(device): {
+                    if device.id > highest {
+                        highest = device.id
+                    }
+                    self.devices.Enqueue($device)
+                }
+            }
+        }
+        highest + 1
+    }
+
+    // Takes every device from the client, or gives every DRM device back.
+    // Returns what a log should tell, a line each.
+    fn switchDevices(&self, live bool) texts.List {
+        var notes = texts.NewList()
+        var left = self.devices.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.devices.Dequeue()
+            match taken {
+                None: {}
+                Some(device): {
+                    var held = device
+                    if live {
+                        const note = held.activate()
+                        if note != "" {
+                            notes.Append($note)
+                        }
+                    } else {
+                        held.deactivate()
+                    }
+                    self.devices.Enqueue($held)
+                }
+            }
+        }
+        notes
+    }
+
+    // Closes every device of the client, however many times it opened
+    // each.
+    fn closeDevices(&self) void {
+        while self.devices.Len() > 0 {
+            const taken = self.devices.Dequeue()
+            match taken {
+                None: {}
+                Some(device): {
+                    var held = device
+                    held.close()
+                }
+            }
+        }
+    }
+
+    // Closes a device once; it goes when the client closed it as many
+    // times as it opened it.
+    fn closeDevice(&self, $device seatDevice) void {
+        var held = device
+        held.refs -= 1
+        if held.refs > 0 {
+            self.devices.Enqueue($held)
+            return
+        }
+        held.close()
+    }
+
+    // Opens a device for the client, or counts one more opening of a
+    // device it holds.
+    fn openDevice(&self, path String, &notes texts.List) openedDevice {
+        if !isActive(self.state) return failedDevice(1)
+        const resolved = linux.ResolvePath(path) else error {
+            return failedDevice(linux.ErrorNumber(error))
+        }
+        const kind = seatKind(resolved)
+        if kind == "" return failedDevice(2)
+        const known = self.takeDevice(0, resolved)
+        match known {
+            None: {}
+            Some(device): {
+                var held = device
+                held.refs += 1
+                const again = openedDevice { id = held.id descriptor = held.descriptor code = 0 }
+                self.devices.Enqueue($held)
+                return again
+            }
+        }
+        if self.devices.Len() >= 128 return failedDevice(24)
+        const opened = OpenDevice(resolved, false)
+        if opened.Code != 0 return failedDevice(opened.Code)
+        if kind == "drm" && SetMaster(opened.Descriptor, true) != 0 {
+            notes.Append(resolved + ": could not become DRM master")
+        }
+        const id = self.nextDevice()
+        self.devices.Enqueue(seatDevice {
+            id = id
+            path = text.Copy(resolved)
+            kind = text.Copy(kind)
+            descriptor = opened.Descriptor
+            refs = 1
+            live = true
+        })
+        openedDevice { id = id descriptor = opened.Descriptor code = 0 }
+    }
+}
+
+fn failedDevice(code i32) openedDevice {
+    openedDevice { id = 0 descriptor = -1 code = code }
+}
+
+// A message a client sent.
+struct seatMessage {
+    opcode u64
+    body own bytes.Bytes
+}
+
+// What the server knows of a client without taking it out.
+struct seatView {
+    found bool
+    session i32
+    state seatState
+    seated bool
+    joined u64
+}
+
+// The numbers of the messages the server sends.
+fn seatOpenedReply() u64 {
+    32769
+}
+
+fn seatClosedReply() u64 {
+    32770
+}
+
+fn deviceOpenedReply() u64 {
+    32771
+}
+
+fn deviceClosedReply() u64 {
+    32772
+}
+
+fn disableSeatEvent() u64 {
+    32773
+}
+
+fn enableSeatEvent() u64 {
+    32774
+}
+
+fn pongReply() u64 {
+    32775
+}
+
+fn sessionSwitchedReply() u64 {
+    32776
+}
+
+fn seatDisabledReply() u64 {
+    32777
+}
+
+fn errorReply() u64 {
+    65535
 }
 
 // The server of the seat: it opens the devices of the display for the
 // compositor that owns the terminal on screen, and takes them back when
-// another terminal comes up. It speaks the protocol of libseat.
-//
-// A client is known by the descriptor of its connection. Its row holds
-// the terminal it sits on, its state, whether it joined the seat, and
-// the bytes of a message that has not arrived whole. A device is known
-// by the client and the number the client knows it by; its row holds
-// the path, the kind (`drm`, `evdev` or `hidraw`), the descriptor, how
-// many times the client opened it and whether it is live.
+// another terminal comes up. It speaks the protocol of libseat, with
+// numbers in the byte order of the machine, low byte first on every
+// machine the system runs on.
 struct SeatServer {
-    clients rows
-    devices rows
-    active String
-    next String
+    clients own collections.Queue<seatClient>
+    // Holds the connection of the client that has the seat, or -1.
+    active i32
+    // Holds the terminal on screen, or -1 while it changes.
     current i32
+    joins u64
     // Holds what happened that a log should tell, a line each. The
     // caller prints and empties it.
     Notes texts.List
@@ -190,435 +349,364 @@ struct SeatServer {
         self.Notes.Append(text.Copy(line))
     }
 
-    fn state(self, client String) String {
-        const fields = self.clients.get(client)
-        if fields.Len() < 4 return clientClosed()
-        fields.At(1)
-    }
-
-    fn session(self, client String) i32 {
-        const fields = self.clients.get(client)
-        if fields.Len() < 4 return -1
-        wholeOf(fields.At(0))
-    }
-
-    fn seated(self, client String) bool {
-        const fields = self.clients.get(client)
-        fields.Len() >= 4 && fields.At(2) == "1"
-    }
-
-    // Lists the devices of a client, by their keys.
-    fn devicesOf(self, client String) texts.List {
-        var out = texts.NewList()
+    fn noteAll(&self, lines texts.List) void {
         var index = 0
-        while index < self.devices.keys.Len() {
-            const key = self.devices.keys.At(index)
-            index += 1
-            if text.StartsWith(key, client + ":") {
-                out.Append($key)
-            }
-        }
-        out
-    }
-
-    fn send(self, client String, opcode u64, body String, passed i32) bool {
-        const size = text.ByteLen(body) / 2
-        const opened = bytes.NewBuilder(size + 4) else {
-            return false
-        }
-        var builder = opened
-        // The builder was made for the header and the body.
-        discard builder.WriteByte(opcode % 256)
-        // The same goes for every byte that follows.
-        discard builder.WriteByte(opcode / 256)
-        // See above.
-        discard builder.WriteByte(size % 256)
-        // See above.
-        discard builder.WriteByte(size / 256)
-        var index u64 = 0
-        while index < size {
-            // See above.
-            discard builder.WriteByte(hexByte(body, index))
+        while index < lines.Len() {
+            self.note(lines.At(index))
             index += 1
         }
-        const data = builder.Finish() else {
-            return false
-        }
-        const descriptor = wholeOf(client)
-        if passed >= 0 {
-            const sent = linux.WriteWithDescriptor(descriptor, data, passed)
-            match sent {
-                Ok(count): true
-                Err(error): false
-            }
-        } else {
-            const sent = linux.WriteSome(descriptor, data)
-            match sent {
-                Ok(count): true
-                Err(error): false
-            }
-        }
     }
 
-    fn sendError(self, client String, code i32) bool {
-        self.send(client, 65535, numberHex(code), -1)
-    }
-
-    fn deactivate(&self, key String) void {
-        const fields = self.devices.get(key)
-        if fields.Len() < 5 || fields.At(4) != "1" return
-        const descriptor = wholeOf(fields.At(2))
-        if fields.At(1) == "drm" {
-            // A device that is gone has no master to drop.
-            discard SetMaster(descriptor, false)
-        }
-        if fields.At(1) != "drm" {
-            Revoke(descriptor, fields.At(1) == "hidraw")
-        }
-        self.devices.set(key, 4, "0")
-    }
-
-    fn activateDevice(&self, key String) void {
-        const fields = self.devices.get(key)
-        if fields.Len() < 5 || fields.At(4) == "1" || fields.At(1) != "drm" return
-        if SetMaster(wholeOf(fields.At(2)), true) != 0 {
-            self.note(fields.At(0) + ": could not become DRM master")
-        }
-        self.devices.set(key, 4, "1")
-    }
-
-    fn closeDevice(&self, key String) void {
-        const fields = self.devices.get(key)
-        if fields.Len() < 5 return
-        const left = wholeOf(fields.At(3)) - 1
-        if left > 0 {
-            self.devices.set(key, 3, format.I32(left))
-            return
-        }
-        self.deactivate(key)
-        linux.CloseDescriptor(wholeOf(fields.At(2)))
-        self.devices.forget(key)
-    }
-
-    // Opens a device for a client. Returns its key, or nothing with the
-    // error number in `code`.
-    fn openDevice(&self, client String, path String, &code i32) String {
-        code = 0
-        if self.state(client) != clientActive() {
-            code = 1
-            return ""
-        }
-        const real = linux.ResolvePath(path) else {
-            code = 2
-            return ""
-        }
-        var kind = ""
-        if text.StartsWith(real, "/dev/input/event") {
-            kind = "evdev"
-        }
-        if text.StartsWith(real, "/dev/dri/") {
-            kind = "drm"
-        }
-        if text.StartsWith(real, "/dev/hidraw") {
-            kind = "hidraw"
-        }
-        if kind == "" {
-            code = 2
-            return ""
-        }
-        const owned = self.devicesOf(client)
-        var id = 1
-        var index = 0
-        while index < owned.Len() {
-            const key = owned.At(index)
-            const fields = self.devices.get(key)
-            index += 1
-            if fields.At(0) == real {
-                self.devices.set(key, 3, format.I32(wholeOf(fields.At(3)) + 1))
-                return key
-            }
-            const number = wholeOf(texts.Cut(key, ":").After)
-            if number >= id {
-                id = number + 1
-            }
-        }
-        if owned.Len() >= 128 {
-            code = 24
-            return ""
-        }
-        const opened = OpenDevice(real, false)
-        if opened.Code != 0 {
-            code = opened.Code
-            return ""
-        }
-        if kind == "drm" && SetMaster(opened.Descriptor, true) != 0 {
-            self.note(real + ": could not become DRM master")
-        }
-        const key = client + ":" + format.I32(id)
-        var fields = fieldsOf(real, kind, format.I32(opened.Descriptor), "1")
-        fields.Append("1")
-        self.devices.put(key, fields)
-        key
-    }
-
-    fn addClient(&self, client String) i32 {
-        if self.seated(client) return 16
-        if self.active != "" && self.state(self.active) != clientPending() return 16
-        if self.session(client) != -1 return 22
-        self.current = CurrentVT()
-        if self.current == -1 return 22
-        var index = 0
-        while self.active != "" && index < self.clients.keys.Len() {
-            const other = self.clients.keys.At(index)
-            index += 1
-            if self.seated(other) && self.session(other) == self.current return 16
-        }
-        self.clients.set(client, 0, format.I32(self.current))
-        self.clients.set(client, 2, "1")
-        self.note("seat client added on VT " + format.I32(self.current))
-        0
-    }
-
-    fn openClient(&self, client String) i32 {
-        const state = self.state(client)
-        if state != clientNew() && state != clientDisabled() return 114
-        if self.active != "" return 16
-        const code = OpenVT(self.session(client))
-        if code != 0 return code
-        const owned = self.devicesOf(client)
-        var index = 0
-        while index < owned.Len() {
-            self.activateDevice(owned.At(index))
-            index += 1
-        }
-        self.clients.set(client, 1, clientActive())
-        self.active = text.Copy(client)
-        if self.send(client, 32774, "", -1) return 0
-        5
-    }
-
-    // Gives the seat to the client that is due: the one a switch was
-    // asked for, or the one on the terminal that came up.
-    fn activate(&self) void {
-        if self.active != "" return
-        var chosen = text.Copy(self.next)
-        self.next = ""
-        if chosen == "" && self.current != -1 {
-            var index = 0
-            while chosen == "" && index < self.clients.keys.Len() {
-                const client = self.clients.keys.At(index)
-                index += 1
-                if self.seated(client) && self.session(client) == self.current {
-                    chosen = text.Copy(client)
+    // Takes out the client of a connection.
+    fn take(&self, connection i32) Option<seatClient> {
+        var found Option<seatClient> = .None
+        var got = false
+        var left = self.clients.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.clients.Dequeue()
+            match taken {
+                None: {}
+                Some(client): {
+                    const wanted = !got && client.connection == connection
+                    got = got || wanted
+                    self.settle($client, wanted, &found)
                 }
             }
         }
-        if chosen != "" {
-            // A client that cannot take the seat stays where it is.
-            discard self.openClient(chosen)
+        found
+    }
+
+    // Hands a client out through `found`, or puts it back.
+    fn settle(&self, $client seatClient, out bool, &found Option<seatClient>) void {
+        if out {
+            found = .Some(client)
+            return
+        }
+        self.clients.Enqueue($client)
+    }
+
+    fn put(&self, $client seatClient) void {
+        self.clients.Enqueue($client)
+    }
+
+    fn peek(&self, connection i32) seatView {
+        var seen = seatView { found = false session = -1 state = .Closed seated = false joined = 0 }
+        var left = self.clients.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.clients.Dequeue()
+            match taken {
+                None: {}
+                Some(client): {
+                    if client.connection == connection {
+                        seen = seatView {
+                            found = true
+                            session = client.session
+                            state = client.state
+                            seated = client.seated
+                            joined = client.joined
+                        }
+                    }
+                    self.clients.Enqueue($client)
+                }
+            }
+        }
+        seen
+    }
+
+    // Returns the client that joined first among those that sit on a
+    // terminal, or -1; with `session` at -1, among all that joined.
+    fn firstOn(&self, session i32) i32 {
+        var chosen = -1
+        var earliest u64 = 0
+        var left = self.clients.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.clients.Dequeue()
+            match taken {
+                None: {}
+                Some(client): {
+                    const fits = client.seated && (session == -1 || client.session == session)
+                    if fits && (chosen == -1 || client.joined < earliest) {
+                        chosen = client.connection
+                        earliest = client.joined
+                    }
+                    self.clients.Enqueue($client)
+                }
+            }
+        }
+        chosen
+    }
+
+    // Lets a client join the seat on the terminal on screen. Returns 0,
+    // or the error number the client is dropped for.
+    fn addClient(&self, &client seatClient) i32 {
+        if client.seated return 16
+        if self.active != -1 && !isPending(self.peek(self.active).state) return 16
+        if client.session != -1 return 22
+        self.current = CurrentVT()
+        if self.current == -1 return 22
+        if self.active != -1 && self.firstOn(self.current) != -1 return 16
+        self.joins += 1
+        client.session = self.current
+        client.seated = true
+        client.joined = self.joins
+        self.note("seat client added on VT " + format.I32(client.session))
+        0
+    }
+
+    // Gives the seat to a client. Returns 0, or the error number.
+    fn openClient(&self, &client seatClient) i32 {
+        if !mayOpen(client.state) return 114
+        if self.active != -1 return 16
+        const code = OpenVT(client.session)
+        if code != 0 return code
+        self.noteAll(client.switchDevices(true))
+        client.state = .Active
+        self.active = client.connection
+        if send(client.connection, enableSeatEvent(), noBody(), -1) return 0
+        5
+    }
+
+    // Gives the seat to the client on the terminal that came up, when
+    // nobody has it.
+    fn activate(&self) void {
+        if self.active != -1 || self.current == -1 return
+        const chosen = self.firstOn(self.current)
+        if chosen == -1 return
+        const taken = self.take(chosen)
+        match taken {
+            None: {}
+            Some(client): {
+                var held = client
+                // A client that cannot take the seat waits for the next
+                // switch.
+                discard self.openClient(&held)
+                self.put($held)
+            }
         }
     }
 
-    fn removeClient(&self, client String) void {
-        if self.next == client {
-            self.next = ""
-        }
-        const session = self.session(client)
-        const state = self.state(client)
-        self.clients.set(client, 2, "0")
-        const owned = self.devicesOf(client)
-        var index = 0
-        while index < owned.Len() {
-            self.devices.set(owned.At(index), 3, "1")
-            self.closeDevice(owned.At(index))
-            index += 1
-        }
-        const current = self.active == client
+    // Takes a client off the seat: its devices close and the seat goes
+    // to the next one. The client must be out of the queue.
+    fn removeClient(&self, &client seatClient) void {
+        client.seated = false
+        client.closeDevices()
+        const current = self.active == client.connection
         if current {
-            self.active = ""
+            self.active = -1
             self.activate()
         }
-        if current && self.active == "" {
+        if current && self.active == -1 {
             CloseVT(self.current)
         }
-        if !current && state != clientClosed() {
-            CloseVT(session)
+        if !current && !isClosed(client.state) {
+            CloseVT(client.session)
         }
-        self.clients.set(client, 1, clientClosed())
-        self.note("seat client on VT " + format.I32(session) + " removed")
+        client.state = .Closed
+        self.note("seat client on VT " + format.I32(client.session) + " removed")
     }
 
-    fn disableClient(&self, client String) void {
-        if self.state(client) != clientActive() return
-        const owned = self.devicesOf(client)
-        var index = 0
-        while index < owned.Len() {
-            self.deactivate(owned.At(index))
-            index += 1
+    // Takes the devices of the client that has the seat and tells it to
+    // stop drawing.
+    fn disableActive(&self) void {
+        const taken = self.take(self.active)
+        match taken {
+            None: {}
+            Some(client): {
+                var held = client
+                if isActive(held.state) {
+                    discard held.switchDevices(false)
+                    held.state = .Pending
+                    // A client that went away is dropped when its
+                    // connection closes.
+                    discard send(held.connection, disableSeatEvent(), noBody(), -1)
+                }
+                self.put($held)
+            }
         }
-        self.clients.set(client, 1, clientPending())
-        // A client that went away is dropped when its connection closes.
-        discard self.send(client, 32773, "", -1)
-    }
-
-    fn handleJoin(&self, client String, size u64) String {
-        if size != 0 return "invalid open_seat message"
-        const added = self.addClient(client)
-        if added != 0 return "error " + format.I32(added)
-        if !self.send(client, 32769, "0600" + "736561743000", -1) return "write failed"
-        // A client that cannot take the seat yet waits for it.
-        discard self.openClient(client)
-        ""
-    }
-
-    fn handleClose(&self, client String, body String) String {
-        const size = text.ByteLen(body) / 2
-        if !self.seated(client) || size != 4 return "invalid close_device message"
-        const id = hexShort(body, 0) + hexShort(body, 2) * 65536
-        const key = client + ":" + format.U64(id)
-        if id == 0 || !self.devices.has(key) return sent(self.sendError(client, 9))
-        self.closeDevice(key)
-        sent(self.send(client, 32772, "", -1))
-    }
-
-    fn handleSwitch(&self, client String, body String) String {
-        const size = text.ByteLen(body) / 2
-        if !self.seated(client) || size != 4 return "invalid switch_session message"
-        const wanted = hexShort(body, 0) + hexShort(body, 2) * 65536
-        const code = self.switchTo(client, wanted)
-        if code != 0 return sent(self.sendError(client, code))
-        sent(self.send(client, 32776, "", -1))
-    }
-
-    fn handleDisable(&self, client String, size u64) String {
-        if !self.seated(client) || size != 0 return "invalid disable_seat message"
-        if self.state(client) != clientPending() return sent(self.sendError(client, 16))
-        self.clients.set(client, 1, clientDisabled())
-        if self.active == client {
-            self.active = ""
-            self.activate()
-        }
-        sent(self.send(client, 32777, "", -1))
     }
 
     // Handles one message of a client. Returns why the client must be
     // dropped, or nothing.
-    fn handle(&self, client String, opcode u64, body String) String {
-        const size = text.ByteLen(body) / 2
-        if opcode == 1 return self.handleJoin(client, size)
-        if opcode == 2 {
-            if size != 0 || !self.seated(client) return "invalid close_seat message"
-            self.removeClient(client)
-            return sent(self.send(client, 32770, "", -1))
+    fn handle(&self, connection i32, message seatMessage) String {
+        const size = message.body.Len() else {
+            return "unreadable message"
         }
-        if opcode == 3 return self.handleOpen(client, body)
-        if opcode == 4 return self.handleClose(client, body)
-        if opcode == 5 return self.handleDisable(client, size)
-        if opcode == 6 return self.handleSwitch(client, body)
-        if opcode == 7 return sent(self.send(client, 32775, "", -1))
+        if message.opcode == 7 return sent(send(connection, pongReply(), noBody(), -1))
+        const taken = self.take(connection)
+        match taken {
+            None: "unknown client"
+            Some(client): {
+                var held = client
+                const holding = self.active == connection
+                const failure = self.handleOf(&held, message.opcode, message.body, size)
+                const released = holding && self.active == -1
+                const disabled = message.opcode == 5 && failure == "" && released
+                self.put($held)
+                if disabled {
+                    self.activate()
+                    return sent(send(connection, seatDisabledReply(), noBody(), -1))
+                }
+                failure
+            }
+        }
+    }
+
+    fn handleOf(&self, &client seatClient, opcode u64, body bytes.Bytes, size u64) String {
+        if opcode == 1 return self.handleJoin(&client, size)
+        if opcode == 2 {
+            if size != 0 || !client.seated return "invalid close_seat message"
+            self.removeClient(&client)
+            return sent(send(client.connection, seatClosedReply(), noBody(), -1))
+        }
+        if opcode == 3 return self.handleOpen(&client, body, size)
+        if opcode == 4 return self.handleClose(&client, body, size)
+        if opcode == 5 return self.handleDisable(&client, size)
+        if opcode == 6 return handleSwitch(&client, body, size, self.current)
         "unknown opcode " + format.U64(opcode)
     }
 
-    fn handleOpen(&self, client String, body String) String {
-        const size = text.ByteLen(body) / 2
-        if !self.seated(client) || size < 2 return "invalid open_device message"
-        const length = hexShort(body, 0)
+    fn handleJoin(&self, &client seatClient, size u64) String {
+        if size != 0 return "invalid open_seat message"
+        const added = self.addClient(&client)
+        if added != 0 return "could not join the seat: error " + format.I32(added)
+        if !send(client.connection, seatOpenedReply(), seatName(), -1) return "write failed"
+        // A client that cannot take the seat yet waits for it.
+        discard self.openClient(&client)
+        ""
+    }
+
+    fn handleOpen(&self, &client seatClient, body bytes.Bytes, size u64) String {
+        if !client.seated || size < 2 return "invalid open_device message"
+        const length = littleNumber(body, 0, 2)
         if length != size - 2 || length == 0 || length > 256 return "invalid device path"
-        if hexByte(body, size - 1) != 0 return "invalid device path"
-        const path = hexText(body, 2, length - 1)
-        if path == "" && length > 1 return "invalid device path"
-        var code i32 = 0
-        const key = self.openDevice(client, path, &code)
-        if key == "" return sent(self.sendError(client, code))
-        const fields = self.devices.get(key)
-        const copy = Duplicate(wholeOf(fields.At(2)))
+        if littleNumber(body, size - 1, 1) != 0 return "invalid device path"
+        const path = pathOf(body, length - 1)
+        if path == "" return "invalid device path"
+        var notes = texts.NewList()
+        const opened = client.openDevice(path, &notes)
+        self.noteAll(notes)
+        if opened.code != 0 return sent(sendError(client.connection, opened.code))
+        const copy = Duplicate(opened.descriptor)
         if copy < 0 {
-            self.closeDevice(key)
-            return sent(self.sendError(client, 5))
+            const held = client.takeDevice(opened.id, "")
+            match held {
+                None: {}
+                Some(device): client.closeDevice($device)
+            }
+            return sent(sendError(client.connection, 5))
         }
-        const id = wholeOf(texts.Cut(key, ":").After)
-        const told = self.send(client, 32771, numberHex(id), copy)
+        const told = send(client.connection, deviceOpenedReply(), numberBody(opened.id), copy)
         linux.CloseDescriptor(copy)
         sent(told)
     }
 
-    fn switchTo(&self, client String, wanted u64) i32 {
-        if self.state(client) != clientActive() return 1
-        if wanted == 0 || wanted >= 2147483648 return 22
-        const vt = i32.From(wanted) else {
-            return 22
+    fn handleClose(&self, &client seatClient, body bytes.Bytes, size u64) String {
+        if !client.seated || size != 4 return "invalid close_device message"
+        const id = signedOf(littleNumber(body, 0, 4))
+        if id == 0 return sent(sendError(client.connection, 9))
+        const held = client.takeDevice(id, "")
+        match held {
+            None: sent(sendError(client.connection, 9))
+            Some(device): {
+                client.closeDevice($device)
+                sent(send(client.connection, deviceClosedReply(), noBody(), -1))
+            }
         }
-        if vt == self.session(client) || self.next != "" return 0
-        SwitchVT(self.current, vt)
+    }
+
+    fn handleDisable(&self, &client seatClient, size u64) String {
+        if !client.seated || size != 0 return "invalid disable_seat message"
+        if !isPending(client.state) return sent(sendError(client.connection, 16))
+        client.state = .Disabled
+        if self.active == client.connection {
+            self.active = -1
+            return ""
+        }
+        sent(send(client.connection, seatDisabledReply(), noBody(), -1))
     }
 
     // Takes in a connection that was just accepted.
-    fn Accept(&self, descriptor i32) void {
+    fn Accept(&self, connection i32) void {
         // A connection that cannot be read without waiting is read as it
         // comes; the messages of a seat client are short.
-        discard linux.DoNotWait(descriptor)
-        self.clients.put(format.I32(descriptor), fieldsOf("-1", clientNew(), "0", ""))
+        discard linux.DoNotWait(connection)
+        self.put(seatClient {
+            connection = connection
+            joined = 0
+            session = -1
+            state = .Fresh
+            seated = false
+            pending = noBody()
+            devices = collections.NewQueue<seatDevice>()
+        })
     }
 
-    // Drops a client: its devices are closed, the seat goes to the next
-    // one and its connection is closed.
-    fn Drop(&self, descriptor i32) void {
-        const client = format.I32(descriptor)
-        if !self.clients.has(client) return
-        if self.seated(client) {
-            self.removeClient(client)
+    // Drops a client: its devices close, the seat goes to the next one
+    // and its connection closes.
+    fn Drop(&self, connection i32) void {
+        const taken = self.take(connection)
+        match taken {
+            None: {}
+            Some(client): {
+                var held = client
+                if held.seated {
+                    self.removeClient(&held)
+                }
+                linux.CloseDescriptor(connection)
+            }
         }
-        self.clients.forget(client)
-        linux.CloseDescriptor(descriptor)
     }
 
     // Reads what a client sent and handles every whole message. It
     // reports whether the client stays; one that does not was dropped.
-    fn Readable(&self, descriptor i32) bool {
-        const client = format.I32(descriptor)
-        if !self.clients.has(client) return false
-        var pending = self.clients.get(client).At(3)
-        const read = linux.ReadSome(descriptor, 4096)
-        match read {
-            Err(error): {
-                if !linux.NothingYet(error) {
-                    self.Drop(descriptor)
-                    return false
+    fn Readable(&self, connection i32) bool {
+        var messages = collections.NewQueue<seatMessage>()
+        if !self.receive(connection, &messages) {
+            self.Drop(connection)
+            return false
+        }
+        while messages.Len() > 0 {
+            const taken = messages.Dequeue()
+            match taken {
+                None: {}
+                Some(message): {
+                    const failure = self.handle(connection, message)
+                    if failure != "" {
+                        const session = self.peek(connection).session
+                        self.note("seat client " + format.I32(session) + ": " + failure)
+                        self.Drop(connection)
+                        return false
+                    }
                 }
             }
-            Ok(data): {
-                const got = hexOf(data)
-                if got == "" {
-                    self.Drop(descriptor)
-                    return false
-                }
-                pending += got
-            }
         }
-        var size = text.ByteLen(pending) / 2
-        while size >= 4 && size >= 4 + hexShort(pending, 2) {
-            const length = hexShort(pending, 2)
-            const opcode = hexShort(pending, 0)
-            const body = texts.Slice(pending, 8, 8 + length * 2)
-            pending = texts.Slice(pending, 8 + length * 2, text.ByteLen(pending))
-            size = text.ByteLen(pending) / 2
-            const failure = self.handle(client, opcode, body)
-            if failure != "" {
-                self.note("seat client " + format.I32(self.session(client)) + ": " + failure)
-                self.Drop(descriptor)
-                return false
-            }
-        }
-        self.clients.set(client, 3, pending)
         true
+    }
+
+    // Reads what waits on a connection and cuts every whole message off
+    // the bytes of the client. Returns false when the connection ended.
+    fn receive(&self, connection i32, &messages collections.Queue<seatMessage>) bool {
+        const taken = self.take(connection)
+        match taken {
+            None: false
+            Some(client): {
+                var held = client
+                const fine = readInto(&held, &messages)
+                self.put($held)
+                fine
+            }
+        }
     }
 
     // Lets the terminal on screen go, when the kernel asks: the client
     // that draws on it is told to stop.
     fn Released(&self) void {
         self.current = CurrentVT()
-        if self.active != "" {
-            self.disableClient(self.active)
+        if self.active != -1 {
+            self.disableActive()
         }
         AcknowledgeVT(self.current, true)
         self.current = -1
@@ -629,10 +717,72 @@ struct SeatServer {
     fn Acquired(&self) void {
         self.current = CurrentVT()
         AcknowledgeVT(self.current, false)
-        if self.active == "" {
-            self.activate()
+        self.activate()
+    }
+}
+
+// Asks for a switch to another terminal, through the one on screen.
+// Returns why the client must be dropped, or nothing.
+fn handleSwitch(&client seatClient, body bytes.Bytes, size u64, current i32) String {
+    if !client.seated || size != 4 return "invalid switch_session message"
+    const wanted = signedOf(littleNumber(body, 0, 4))
+    var code = 0
+    if !isActive(client.state) {
+        code = 1
+    } else {
+        code = switchCode(wanted, client.session, current)
+    }
+    if code != 0 return sent(sendError(client.connection, code))
+    sent(send(client.connection, sessionSwitchedReply(), noBody(), -1))
+}
+
+fn switchCode(wanted i32, session i32, current i32) i32 {
+    if wanted <= 0 return 22
+    if wanted == session return 0
+    SwitchVT(current, wanted)
+}
+
+// Reads what waits on a connection into the bytes a client left over,
+// and cuts every whole message off them.
+fn readInto(&client seatClient, &messages collections.Queue<seatMessage>) bool {
+    const read = linux.ReadSome(client.connection, 4096)
+    var arrived = noBody()
+    match read {
+        Err(error): {
+            if !linux.NothingYet(error) return false
+        }
+        Ok(data): {
+            const count = data.Len() else {
+                return false
+            }
+            if count == 0 return false
+            arrived = data
         }
     }
+    const joined = joinBytes(client.pending, arrived) else {
+        return false
+    }
+    var rest = joined
+    var whole = true
+    while whole {
+        const size = rest.Len() else {
+            return false
+        }
+        const length = littleNumber(rest, 2, 2)
+        whole = size >= 4 && size >= 4 + length
+        if whole {
+            const body = rest.Slice(4, 4 + length) else {
+                return false
+            }
+            messages.Enqueue(seatMessage { opcode = littleNumber(rest, 0, 2) body = body })
+            const after = rest.Slice(4 + length, size) else {
+                return false
+            }
+            rest = after
+        }
+    }
+    client.pending = rest
+    true
 }
 
 fn sent(done bool) String {
@@ -640,38 +790,176 @@ fn sent(done bool) String {
     "write failed"
 }
 
-// Writes a number as the four bytes of a message, low byte first, in
-// hexadecimal digits.
-fn numberHex(value i32) String {
-    const digits = "0123456789abcdef"
-    const wide = i64.From(value)
+fn noBody() own bytes.Bytes {
+    bytes.FromText("")
+}
+
+// Joins two runs of bytes into one.
+fn joinBytes(first bytes.Bytes, second bytes.Bytes) Result<own bytes.Bytes, bytes.Error> {
+    const firstSize = first.Len() else error {
+        return .Err(error)
+    }
+    const secondSize = second.Len() else error {
+        return .Err(error)
+    }
+    const opened = bytes.NewBuilder(firstSize + secondSize) else error {
+        return .Err(error)
+    }
+    var builder = opened
+    builder.Write(first) else error {
+        return .Err(error)
+    }
+    builder.Write(second) else error {
+        return .Err(error)
+    }
+    builder.Finish()
+}
+
+// Returns the number held by `width` bytes from a position, low byte
+// first; 0 when the bytes end before.
+fn littleNumber(data bytes.Bytes, from u64, width u64) u64 {
+    var value u64 = 0
+    var index = width
+    while index > 0 {
+        index -= 1
+        const byte = data.At(from + index) else {
+            return 0
+        }
+        value = value * 256 + byte
+    }
+    value
+}
+
+// Reads four bytes as a signed number, as the protocol carries one.
+fn signedOf(value u64) i32 {
+    if value >= 2147483648 {
+        const below = i64.From(value) else {
+            return -1
+        }
+        const negative = i32.From(below - 4294967296) else {
+            return -1
+        }
+        return negative
+    }
+    const positive = i32.From(value) else {
+        return -1
+    }
+    positive
+}
+
+// Returns the text of the first `count` bytes after the length of a
+// device path, or nothing when they hold a NUL byte or are not UTF-8.
+fn pathOf(body bytes.Bytes, count u64) String {
+    var index u64 = 0
+    while index < count {
+        if littleNumber(body, 2 + index, 1) == 0 return ""
+        index += 1
+    }
+    const part = body.Slice(2, 2 + count) else {
+        return ""
+    }
+    const words = part.Text() else {
+        return ""
+    }
+    text.Copy(words)
+}
+
+// Writes a number as the four bytes of a message, low byte first.
+fn numberBody(value i32) own bytes.Bytes {
     var rest u64 = 0
+    const wide = i64.From(value)
     if wide >= 0 {
         const positive = u64.From(wide) else {
-            return "00000000"
+            return noBody()
         }
         rest = positive
     }
-    var out = ""
+    const opened = bytes.NewBuilder(4) else {
+        return noBody()
+    }
+    var builder = opened
     var count = 0
     while count < 4 {
-        const byte = rest % 256
-        out += texts.Slice(digits, byte / 16, byte / 16 + 1)
-        out += texts.Slice(digits, byte % 16, byte % 16 + 1)
+        // The builder was made for the four bytes.
+        discard builder.WriteByte(rest % 256)
         rest = rest / 256
         count += 1
     }
-    out
+    const done = builder.Finish() else {
+        return noBody()
+    }
+    done
+}
+
+// The body of the reply to a client that joined: the length of the name
+// of the seat and the name, ended by a NUL byte.
+fn seatName() own bytes.Bytes {
+    const opened = bytes.NewBuilder(8) else {
+        return noBody()
+    }
+    var builder = opened
+    // The builder was made for the eight bytes.
+    discard builder.WriteByte(6)
+    // The same goes for every byte that follows.
+    discard builder.WriteByte(0)
+    // See above.
+    discard builder.Write(bytes.FromText("seat0"))
+    // See above.
+    discard builder.WriteByte(0)
+    const done = builder.Finish() else {
+        return noBody()
+    }
+    done
+}
+
+// Sends a message to a client, with a descriptor riding on it when
+// `passed` is not -1. Reports whether the client took it.
+fn send(connection i32, opcode u64, body bytes.Bytes, passed i32) bool {
+    const size = body.Len() else {
+        return false
+    }
+    const opened = bytes.NewBuilder(size + 4) else {
+        return false
+    }
+    var builder = opened
+    // The builder was made for the header and the body.
+    discard builder.WriteByte(opcode % 256)
+    // The same goes for every byte that follows.
+    discard builder.WriteByte(opcode / 256)
+    // See above.
+    discard builder.WriteByte(size % 256)
+    // See above.
+    discard builder.WriteByte(size / 256)
+    // See above.
+    discard builder.Write(body)
+    const data = builder.Finish() else {
+        return false
+    }
+    if passed >= 0 {
+        const handed = linux.WriteWithDescriptor(connection, data, passed)
+        return match handed {
+            Ok(count): count == size + 4
+            Err(error): false
+        }
+    }
+    const written = linux.WriteSome(connection, data)
+    match written {
+        Ok(count): count == size + 4
+        Err(error): false
+    }
+}
+
+fn sendError(connection i32, code i32) bool {
+    send(connection, errorReply(), numberBody(code), -1)
 }
 
 // Starts a seat server with no client.
-fn NewSeatServer() SeatServer {
-    SeatServer {
-        clients = newRows()
-        devices = newRows()
-        active = ""
-        next = ""
+fn NewSeatServer() own SeatServer {
+    own SeatServer {
+        clients = collections.NewQueue<seatClient>()
+        active = -1
         current = -1
+        joins = 0
         Notes = texts.NewList()
     }
 }

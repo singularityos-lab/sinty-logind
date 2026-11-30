@@ -1,0 +1,63 @@
+package sinty.login
+
+import std.text
+
+// These tests talk to the PAM of the machine through the service
+// `greetd`. `LOGIN_PAM` says which stack the service has for the run:
+// `permit`, `deny` or `ask`; without it they do nothing.
+
+test "a user PAM lets in gets a session with its environment" {
+    if configured("LOGIN_PAM") != "permit" return
+    var login = Authenticate("anyone")
+    expect(login.Started())
+    const said = login.Next()
+    expect(said.Kind == "done")
+    login.Settle()
+    expect(login.PutEnv("XDG_SESSION_ID", "7") == 0)
+    expect(login.PutEnv("XDG_SEAT", "seat0") == 0)
+    expect(login.Establish() == 0)
+    expect(login.OpenSession() == 0)
+    const environment = "\n" + login.Environment() + "\n"
+    expect(text.Contains(environment, "\nXDG_SESSION_ID=7\n"))
+    expect(text.Contains(environment, "\nXDG_SEAT=seat0\n"))
+    expect(login.CloseSession() == 0)
+    expect(login.Delete() == 0)
+    login.End()
+    expect(!login.Started())
+    var silent = OpenTransaction("anyone")
+    expect(silent.Started())
+    expect(silent.OpenSession() == 0)
+    expect(silent.CloseSession() == 0)
+    silent.End()
+}
+
+test "a user PAM turns away is told in the words of a greeter" {
+    if configured("LOGIN_PAM") != "deny" return
+    var login = Authenticate("anyone")
+    expect(login.Started())
+    const said = login.Next()
+    expect(said.Kind == "failed" && said.Code == 7)
+    expect(LoginFailure(said.Code, said.Text) == "Authentication failed")
+    expect(LoginFailure(6, "Permission denied") == "Permission denied")
+    login.Settle()
+    login.End()
+}
+
+test "what PAM asks reaches the program and its answer goes back" {
+    if configured("LOGIN_PAM") != "ask" return
+    var login = Authenticate("nobody-here")
+    expect(login.Started())
+    const asked = login.Next()
+    expect(asked.Kind == "secret" && text.StartsWith(asked.Text, "Password"))
+    expect(login.Answer("not the password"))
+    const verdict = login.Next()
+    expect(verdict.Kind == "failed")
+    expect(LoginFailure(verdict.Code, verdict.Text) == "Authentication failed")
+    login.Settle()
+    login.End()
+    var second = Authenticate("nobody-here")
+    const again = second.Next()
+    expect(again.Kind == "secret")
+    second.Abandon()
+    expect(!second.Started())
+}
