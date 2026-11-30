@@ -1,0 +1,62 @@
+package sinty.login
+
+import std.format
+import std.parse
+import std.text
+import sysfiles
+import texts
+
+// Returns the fields of a `stat` file of `/proc` that follow the name of
+// the program, which may itself hold spaces and parentheses; the state
+// comes first. Nothing when the file cannot be read.
+fn statFields(path String) texts.List {
+    const stat = sysfiles.Trimmed(path)
+    var closed = text.ByteLen(stat)
+    var seen = false
+    while closed > 0 && !seen {
+        closed -= 1
+        seen = texts.ByteAt(stat, closed) == 41
+    }
+    if !seen return texts.NewList()
+    texts.Fields(texts.Slice(stat, closed + 1, text.ByteLen(stat)))
+}
+
+// Returns the real user of the process or thread a `status` file of
+// `/proc` describes, or -1.
+fn statusUser(path String) i64 {
+    const lines = texts.Split(sysfiles.Trimmed(path), 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if !text.StartsWith(line, "Uid:") continue
+        const parts = texts.Fields(texts.Slice(line, 4, text.ByteLen(line)))
+        if parts.Len() == 0 return -1
+        const number = parse.U64(parts.At(0)) else {
+            return -1
+        }
+        const user = i64.From(number) else {
+            return -1
+        }
+        return user
+    }
+    - 1
+}
+
+// Returns the parent of a process, or 0 when it is gone.
+fn ParentOf(proc String, pid i32) i32 {
+    const fields = statFields(proc + "/" + format.I32(pid) + "/stat")
+    if fields.Len() < 2 return 0
+    const number = parse.I64(fields.At(1)) else {
+        return 0
+    }
+    const parent = i32.From(number) else {
+        return 0
+    }
+    parent
+}
+
+// Returns the real user of a process, or -1 when it is gone.
+fn OwnerOf(proc String, pid i32) i64 {
+    statusUser(proc + "/" + format.I32(pid) + "/status")
+}

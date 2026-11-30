@@ -35,36 +35,17 @@ fn noThread() threadInfo {
 
 fn readThread(proc String, pid i64, tid i64) threadInfo {
     const directory = proc + "/" + format.I64(pid) + "/task/" + format.I64(tid)
-    const stat = sysfiles.Trimmed(directory + "/stat")
-    var closed = text.ByteLen(stat)
-    var seen = false
-    while closed > 0 && !seen {
-        closed -= 1
-        seen = texts.ByteAt(stat, closed) == 41
-    }
-    if !seen return noThread()
-    const fields = texts.Fields(texts.Slice(stat, closed + 1, text.ByteLen(stat)))
+    const fields = statFields(directory + "/stat")
     if fields.Len() < 20 return noThread()
     const start = parse.U64(fields.At(19)) else {
         return noThread()
     }
-    const lines = texts.Split(sysfiles.Trimmed(directory + "/status"), 10)
-    var index = 0
-    while index < lines.Len() {
-        const line = lines.At(index)
-        index += 1
-        if !text.StartsWith(line, "Uid:") continue
-        const parts = texts.Fields(texts.Slice(line, 4, text.ByteLen(line)))
-        if parts.Len() == 0 return noThread()
-        const number = parse.U64(parts.At(0)) else {
-            return noThread()
-        }
-        const user = u32.From(number) else {
-            return noThread()
-        }
-        return threadInfo { start = start user = user found = true }
+    const owner = statusUser(directory + "/status")
+    if owner < 0 return noThread()
+    const user = u32.From(owner) else {
+        return noThread()
     }
-    noThread()
+    threadInfo { start = start user = user found = true }
 }
 
 // The realtime time limit of a process, and whether it could be read;

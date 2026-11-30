@@ -1,0 +1,746 @@
+package sinty.login
+
+import linux
+import std.collections
+import std.format
+import std.text
+import sysfiles
+import texts
+
+// Returns the object path of a session on the bus. Every byte of the
+// identifier that is not a letter or a digit is written as `_` and two
+// hexadecimal digits, after the `_3` every path starts with.
+fn SessionPath(id String) String {
+    const digits = "0123456789abcdef"
+    var out = "/org/freedesktop/login1/session/_3"
+    var index u64 = 0
+    while index < text.ByteLen(id) {
+        const code = texts.ByteAt(id, index)
+        const letter = (code >= 97 && code <= 122) || (code >= 65 && code <= 90)
+        if letter || (code >= 48 && code <= 57) {
+            out += texts.Slice(id, index, index + 1)
+        } else {
+            out += "_" + texts.Slice(digits, code / 16, code / 16 + 1)
+            out += texts.Slice(digits, code % 16, code % 16 + 1)
+        }
+        index += 1
+    }
+    out
+}
+
+// Returns the object path of a user on the bus.
+fn UserPath(uid u32) String {
+    "/org/freedesktop/login1/user/_" + format.I64(i64.From(uid))
+}
+
+// The major number of DRM devices.
+fn drmMajor() u32 {
+    226
+}
+
+// The major number of input devices.
+fn inputMajor() u32 {
+    13
+}
+
+// A device node a session controller took.
+struct LoginDevice {
+    Major u32
+    Minor u32
+    Descriptor i32
+    // Tells that the device was taken away from the session.
+    Paused bool
+
+    // Reports whether the device is a DRM node.
+    fn IsDRM(self) bool {
+        self.Major == drmMajor()
+    }
+
+    // Takes the device from the session: DRM drops master and input is
+    // cut off, so a session in the background reads no keystrokes.
+    fn Pause(&self) void {
+        if self.Paused return
+        self.Paused = true
+        if !self.IsDRM() {
+            Revoke(self.Descriptor, false)
+            return
+        }
+        // A device that went away has no master to drop.
+        discard SetMaster(self.Descriptor, false)
+    }
+
+    // Gives the device back. Input that was cut off cannot be used
+    // again, so it is opened anew and the new descriptor replaces the
+    // old one. Returns 0, or the error number of the kernel.
+    fn Resume(&self, sys String) i32 {
+        if !self.Paused return 0
+        if self.IsDRM() {
+            const code = SetMaster(self.Descriptor, true)
+            if code != 0 return code
+            self.Paused = false
+            return 0
+        }
+        const fresh = OpenSessionDevice(sys, self.Major, self.Minor, true)
+        if fresh.Code != 0 return fresh.Code
+        linux.CloseDescriptor(self.Descriptor)
+        self.Descriptor = fresh.Device.Descriptor
+        self.Paused = false
+        0
+    }
+
+    // Lets the device go.
+    fn Close(&self) void {
+        if self.IsDRM() {
+            // A device that went away has no master to drop.
+            discard SetMaster(self.Descriptor, false)
+        }
+        linux.CloseDescriptor(self.Descriptor)
+    }
+}
+
+// A device opened for a session, or why it could not be: the error
+// number of the kernel in `Code`, 0 when it opened, and a reason to show
+// the caller.
+struct OpenedSessionDevice {
+    Device LoginDevice
+    Code i32
+    Reason String
+}
+
+fn refusedDevice(code i32, reason String) OpenedSessionDevice {
+    OpenedSessionDevice {
+        Device = LoginDevice { Major = 0 Minor = 0 Descriptor = -1 Paused = true }
+        Code = code
+        Reason = text.Copy(reason)
+    }
+}
+
+// Opens a graphics or input device for a session, from its numbers and
+// the node `sys` (usually `/sys`) names for them. A DRM node becomes
+// master when the session is on screen; any device of a session in the
+// background starts taken away.
+fn OpenSessionDevice(sys String, major u32, minor u32, active bool) OpenedSessionDevice {
+    const numbers = format.I64(i64.From(major)) + ":" + format.I64(i64.From(minor))
+    if major != drmMajor() && major != inputMajor() {
+        return refusedDevice(1, "device " + numbers + " is not a seat device")
+    }
+    const uevent = sys + "/dev/char/" + numbers + "/uevent"
+    if !sysfiles.Exists(uevent) return refusedDevice(2, "device " + numbers + " is not there")
+    const name = sysfiles.ReadPlainSettings(uevent).Get("DEVNAME")
+    if name == "" || text.Contains(name, "..") {
+        return refusedDevice(2, "device " + numbers + " has no node")
+    }
+    const path = "/dev/" + name
+    const found = NumbersOf(path)
+    if found.Major != major || found.Minor != minor {
+        return refusedDevice(2, path + " is not device " + numbers)
+    }
+    const opened = OpenDevice(path, true)
+    if opened.Code != 0 {
+        return refusedDevice(opened.Code, path + ": error " + format.I32(opened.Code))
+    }
+    var device = LoginDevice {
+        Major = major
+        Minor = minor
+        Descriptor = opened.Descriptor
+        Paused = false
+    }
+    if device.IsDRM() && active {
+        // A device another master holds still opens; the session waits.
+        discard SetMaster(device.Descriptor, true)
+    }
+    if !active {
+        device.Pause()
+    }
+    OpenedSessionDevice { Device = device Code = 0 Reason = "" }
+}
+
+// A device whose state changed, for the signals that tell the session:
+// `Kind` is `pause` for DRM and `force` for input when it is taken away,
+// and `Descriptor` the one to use again when it comes back.
+struct DeviceChange {
+    Major u32
+    Minor u32
+    Kind String
+    Descriptor i32
+}
+
+// One login or greeter session.
+struct Session {
+    ID String
+    UID u32
+    Name String
+    Leader i32
+    // Holds `user` or `greeter`.
+    Class String
+    Type String
+    VT i32
+    // Holds when the session started, in microseconds since 1970.
+    Started u64
+    // Holds the bus name of the controller, or nothing.
+    Controller String
+    Idle bool
+    Locked bool
+    devices own collections.Queue<LoginDevice>
+
+    // Takes out the device with these numbers.
+    fn TakeDevice(&self, major u32, minor u32) Option<LoginDevice> {
+        var found Option<LoginDevice> = .None
+        var got = false
+        var left = self.devices.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.devices.Dequeue()
+            match taken {
+                None: {}
+                Some(device): {
+                    const wanted = !got && device.Major == major && device.Minor == minor
+                    got = got || wanted
+                    self.settle($device, wanted, &found)
+                }
+            }
+        }
+        found
+    }
+
+    fn settle(&self, $device LoginDevice, out bool, &found Option<LoginDevice>) void {
+        if out {
+            found = .Some(device)
+            return
+        }
+        self.devices.Enqueue($device)
+    }
+
+    // Keeps a device the controller took.
+    fn PutDevice(&self, $device LoginDevice) void {
+        self.devices.Enqueue($device)
+    }
+
+    // Reports whether the session holds the device with these numbers.
+    fn HasDevice(&self, major u32, minor u32) bool {
+        const taken = self.TakeDevice(major, minor)
+        match taken {
+            None: false
+            Some(device): {
+                self.devices.Enqueue($device)
+                true
+            }
+        }
+    }
+
+    // Lets every device go.
+    fn CloseDevices(&self) void {
+        while self.devices.Len() > 0 {
+            const taken = self.devices.Dequeue()
+            match taken {
+                None: {}
+                Some(device): {
+                    var held = device
+                    held.Close()
+                }
+            }
+        }
+    }
+
+    // Takes every device away and returns those that were in use.
+    fn PauseDevices(&self) own collections.Queue<DeviceChange> {
+        var changes = collections.NewQueue<DeviceChange>()
+        var left = self.devices.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.devices.Dequeue()
+            match taken {
+                None: {}
+                Some(device): {
+                    var held = device
+                    if !held.Paused {
+                        held.Pause()
+                        changes.Enqueue(DeviceChange {
+                            Major = held.Major
+                            Minor = held.Minor
+                            Kind = pauseKind(held.IsDRM())
+                            Descriptor = held.Descriptor
+                        })
+                    }
+                    self.devices.Enqueue($held)
+                }
+            }
+        }
+        changes
+    }
+
+    // Gives every device back and returns those that came back. One that
+    // cannot come back is told in `failures`, a line each.
+    fn ResumeDevices(&self, sys String, &failures texts.List) own collections.Queue<DeviceChange> {
+        var changes = collections.NewQueue<DeviceChange>()
+        var left = self.devices.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.devices.Dequeue()
+            match taken {
+                None: {}
+                Some(device): {
+                    var held = device
+                    resumeOne(&held, sys, &changes, &failures)
+                    self.devices.Enqueue($held)
+                }
+            }
+        }
+        changes
+    }
+}
+
+fn resumeOne(
+    &device LoginDevice,
+    sys String,
+    &changes collections.Queue<DeviceChange>,
+    &failures texts.List
+) void {
+    if !device.Paused return
+    const code = device.Resume(sys)
+    const numbers = format.I64(i64.From(device.Major)) + ":" + format.I64(i64.From(device.Minor))
+    if code != 0 {
+        failures.Append("resuming " + numbers + ": error " + format.I32(code))
+        return
+    }
+    changes.Enqueue(DeviceChange {
+        Major = device.Major
+        Minor = device.Minor
+        Kind = "resume"
+        Descriptor = device.Descriptor
+    })
+}
+
+fn pauseKind(drm bool) String {
+    if drm return "pause"
+    "force"
+}
+
+// Starts a session that holds no device yet.
+fn NewSession(
+    id String,
+    uid u32,
+    name String,
+    leader i32,
+    class String,
+    vt i32,
+    started u64
+) Session {
+    Session {
+        ID = text.Copy(id)
+        UID = uid
+        Name = text.Copy(name)
+        Leader = leader
+        Class = text.Copy(class)
+        Type = "wayland"
+        VT = vt
+        Started = started
+        Controller = ""
+        Idle = false
+        Locked = false
+        devices = collections.NewQueue<LoginDevice>()
+    }
+}
+
+// What the table knows of a session, copied out of it.
+struct SessionFacts {
+    Found bool
+    ID String
+    UID u32
+    Name String
+    Leader i32
+    Class String
+    Type String
+    VT i32
+    Started u64
+    Controller String
+    Idle bool
+    Locked bool
+}
+
+fn noFacts() SessionFacts {
+    SessionFacts {
+        Found = false
+        ID = ""
+        UID = 0
+        Name = ""
+        Leader = 0
+        Class = ""
+        Type = ""
+        VT = 0
+        Started = 0
+        Controller = ""
+        Idle = false
+        Locked = false
+    }
+}
+
+fn factsOf(session Session) SessionFacts {
+    SessionFacts {
+        Found = true
+        ID = text.Copy(session.ID)
+        UID = session.UID
+        Name = text.Copy(session.Name)
+        Leader = session.Leader
+        Class = text.Copy(session.Class)
+        Type = text.Copy(session.Type)
+        VT = session.VT
+        Started = session.Started
+        Controller = text.Copy(session.Controller)
+        Idle = session.Idle
+        Locked = session.Locked
+    }
+}
+
+// A lock that holds back sleep or shutdown until its descriptor closes.
+struct Inhibitor {
+    // Holds what it holds back, such as `sleep` or `shutdown:sleep`.
+    What String
+    Who String
+    Why String
+    // Holds `block` or `delay`.
+    Mode String
+    UID u32
+    PID u32
+    // Holds the end the daemon keeps; the caller holds the other.
+    Descriptor i32
+}
+
+// Reports whether a list of locks such as `shutdown:sleep` holds one.
+fn locks(list String, what String) bool {
+    texts.Split(list, 58).Find(what) >= 0
+}
+
+// A change of the session on screen: the one that stopped being active
+// and the one that became so, either of them nothing.
+struct ActiveChange {
+    Changed bool
+    Previous String
+    Next String
+}
+
+// The sessions of the seat, the one on screen and the inhibitors.
+struct Sessions {
+    items own collections.Queue<Session>
+    // Holds the identifier of the session on screen, or nothing.
+    Active String
+    inhibitors own collections.Queue<Inhibitor>
+
+    // Counts the sessions.
+    fn Len(self) i32 {
+        self.items.Len()
+    }
+
+    // Adds a session.
+    fn Add(&self, $session Session) void {
+        self.items.Enqueue($session)
+    }
+
+    // Takes out the session with an identifier. Put it back with `Put`.
+    fn Take(&self, id String) Option<Session> {
+        var found Option<Session> = .None
+        var got = false
+        var left = self.items.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.items.Dequeue()
+            match taken {
+                None: {}
+                Some(session): {
+                    const wanted = !got && session.ID == id
+                    got = got || wanted
+                    self.settle($session, wanted, &found)
+                }
+            }
+        }
+        found
+    }
+
+    fn settle(&self, $session Session, out bool, &found Option<Session>) void {
+        if out {
+            found = .Some(session)
+            return
+        }
+        self.items.Enqueue($session)
+    }
+
+    // Puts back a session that was taken out.
+    fn Put(&self, $session Session) void {
+        self.items.Enqueue($session)
+    }
+
+    // Returns what is known of a session, without taking it out.
+    fn Facts(&self, id String) SessionFacts {
+        var seen = noFacts()
+        var left = self.items.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.items.Dequeue()
+            match taken {
+                None: {}
+                Some(session): {
+                    if session.ID == id {
+                        seen = factsOf(session)
+                    }
+                    self.items.Enqueue($session)
+                }
+            }
+        }
+        seen
+    }
+
+    // Reports whether there is a session with an identifier.
+    fn Has(&self, id String) bool {
+        self.Facts(id).Found
+    }
+
+    // Lists the identifiers of the sessions, sorted.
+    fn IDs(&self) texts.List {
+        var out = texts.NewList()
+        var left = self.items.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.items.Dequeue()
+            match taken {
+                None: {}
+                Some(session): {
+                    out.Append(text.Copy(session.ID))
+                    self.items.Enqueue($session)
+                }
+            }
+        }
+        out.Sorted()
+    }
+
+    // Reports whether a user has a session.
+    fn OwnedBy(&self, uid u32) bool {
+        self.firstWhere(uid, "", -1) != ""
+    }
+
+    // Returns the first session that matches a user, a class and a
+    // leader; nothing, the class nothing and the leader -1 match any.
+    fn firstWhere(&self, uid u32, class String, leader i32) String {
+        var found = ""
+        var left = self.items.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.items.Dequeue()
+            match taken {
+                None: {}
+                Some(session): {
+                    const user = leader != -1 || session.UID == uid
+                    const kind = class == "" || session.Class == class
+                    const led = leader == -1 || session.Leader == leader
+                    if found == "" && user && kind && led {
+                        found = text.Copy(session.ID)
+                    }
+                    self.items.Enqueue($session)
+                }
+            }
+        }
+        found
+    }
+
+    // Returns the session a process belongs to through the leader of
+    // one of its ancestors, or nothing. `proc` is usually `/proc`.
+    fn ForProcess(&self, proc String, pid i32) String {
+        var process = pid
+        while process > 1 {
+            const found = self.firstWhere(0, "", process)
+            if found != "" return found
+            process = ParentOf(proc, process)
+        }
+        ""
+    }
+
+    // Returns the user session of a user: the one on screen when it is
+    // theirs, otherwise the one that started first. Nothing when there
+    // is none.
+    fn ForUser(&self, uid u32) String {
+        const active = self.Facts(self.Active)
+        if active.Found && active.UID == uid && active.Class == "user" return text.Copy(active.ID)
+        var found = ""
+        var earliest u64 = 0
+        var left = self.items.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.items.Dequeue()
+            match taken {
+                None: {}
+                Some(session): {
+                    const mine = session.UID == uid && session.Class == "user"
+                    if mine && (found == "" || session.Started < earliest) {
+                        found = text.Copy(session.ID)
+                        earliest = session.Started
+                    }
+                    self.items.Enqueue($session)
+                }
+            }
+        }
+        found
+    }
+
+    // Reports whether every user session is idle, and there is one.
+    fn AllIdle(&self) bool {
+        var users = 0
+        var busy = false
+        var left = self.items.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.items.Dequeue()
+            match taken {
+                None: {}
+                Some(session): {
+                    if session.Class == "user" {
+                        users += 1
+                        busy = busy || !session.Idle
+                    }
+                    self.items.Enqueue($session)
+                }
+            }
+        }
+        users > 0 && !busy
+    }
+
+    // Makes a session the one on screen. The display session `c0` keeps
+    // its state when another comes up: the terminal decides it.
+    fn Activate(&self, id String) ActiveChange {
+        if self.Active == id return ActiveChange { Changed = false Previous = "" Next = "" }
+        const previous = self.Facts(self.Active)
+        const next = self.Facts(id)
+        self.Active = text.Copy(id)
+        var left = ""
+        if previous.Found && previous.ID != id && previous.ID != "c0" {
+            left = text.Copy(previous.ID)
+        }
+        var came = ""
+        if next.Found {
+            came = text.Copy(next.ID)
+        }
+        ActiveChange { Changed = true Previous = left Next = came }
+    }
+
+    // Lists the sessions a bus name controls.
+    fn ControlledBy(&self, name String) texts.List {
+        var out = texts.NewList()
+        var left = self.items.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.items.Dequeue()
+            match taken {
+                None: {}
+                Some(session): {
+                    if session.Controller == name {
+                        out.Append(text.Copy(session.ID))
+                    }
+                    self.items.Enqueue($session)
+                }
+            }
+        }
+        out
+    }
+
+    // Keeps an inhibitor until its descriptor is released.
+    fn Inhibit(&self, $inhibitor Inhibitor) void {
+        self.inhibitors.Enqueue($inhibitor)
+    }
+
+    // Forgets the inhibitor kept on a descriptor and closes it. Reports
+    // whether there was one.
+    fn Release(&self, descriptor i32) bool {
+        var found = false
+        var left = self.inhibitors.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.inhibitors.Dequeue()
+            match taken {
+                None: {}
+                Some(inhibitor): {
+                    const gone = !found && inhibitor.Descriptor == descriptor
+                    found = found || gone
+                    self.keepUnless($inhibitor, gone)
+                }
+            }
+        }
+        found
+    }
+
+    fn keepUnless(&self, $inhibitor Inhibitor, gone bool) void {
+        if gone {
+            linux.CloseDescriptor(inhibitor.Descriptor)
+            return
+        }
+        self.inhibitors.Enqueue($inhibitor)
+    }
+
+    // Reports whether an inhibitor in a mode holds back something.
+    fn Holding(&self, mode String, what String) bool {
+        var held = false
+        var left = self.inhibitors.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.inhibitors.Dequeue()
+            match taken {
+                None: {}
+                Some(inhibitor): {
+                    held = held || (inhibitor.Mode == mode && locks(inhibitor.What, what))
+                    self.inhibitors.Enqueue($inhibitor)
+                }
+            }
+        }
+        held
+    }
+
+    // Returns copies of the inhibitors, in the order they came.
+    fn Inhibitors(&self) own collections.Queue<Inhibitor> {
+        var out = collections.NewQueue<Inhibitor>()
+        var left = self.inhibitors.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.inhibitors.Dequeue()
+            match taken {
+                None: {}
+                Some(inhibitor): {
+                    out.Enqueue(Inhibitor {
+                        What = text.Copy(inhibitor.What)
+                        Who = text.Copy(inhibitor.Who)
+                        Why = text.Copy(inhibitor.Why)
+                        Mode = text.Copy(inhibitor.Mode)
+                        UID = inhibitor.UID
+                        PID = inhibitor.PID
+                        Descriptor = inhibitor.Descriptor
+                    })
+                    self.inhibitors.Enqueue($inhibitor)
+                }
+            }
+        }
+        out
+    }
+
+    // Lists the descriptors the inhibitors are kept on, to wait on.
+    fn InhibitorDescriptors(&self) texts.List {
+        var out = texts.NewList()
+        var left = self.inhibitors.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.inhibitors.Dequeue()
+            match taken {
+                None: {}
+                Some(inhibitor): {
+                    out.Append(format.I32(inhibitor.Descriptor))
+                    self.inhibitors.Enqueue($inhibitor)
+                }
+            }
+        }
+        out
+    }
+}
+
+// Starts a table with no session and no inhibitor.
+fn NewSessions() own Sessions {
+    own Sessions {
+        items = collections.NewQueue<Session>()
+        Active = ""
+        inhibitors = collections.NewQueue<Inhibitor>()
+    }
+}

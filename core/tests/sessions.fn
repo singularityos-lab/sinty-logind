@@ -1,0 +1,131 @@
+package sinty.login
+
+import std.fs
+import sysfiles
+
+test "sessions get the object paths the reference gives them" {
+    expect(SessionPath("c0") == "/org/freedesktop/login1/session/_3c0")
+    expect(SessionPath("1") == "/org/freedesktop/login1/session/_31")
+    expect(SessionPath("12") == "/org/freedesktop/login1/session/_312")
+    expect(SessionPath("a-b") == "/org/freedesktop/login1/session/_3a_2db")
+    expect(SessionPath("x_y") == "/org/freedesktop/login1/session/_3x_5fy")
+    expect(SessionPath("A.Z 9") == "/org/freedesktop/login1/session/_3A_2eZ_209")
+    expect(SessionPath("/") == "/org/freedesktop/login1/session/_3_2f")
+    expect(UserPath(1000) == "/org/freedesktop/login1/user/_1000")
+}
+
+fn sampleSessions() own Sessions {
+    var table = NewSessions()
+    table.Add(NewSession("c0", 900, "display", 30, "greeter", 1, 50))
+    table.Add(NewSession("2", 1000, "anna", 40, "user", 2, 200))
+    table.Add(NewSession("3", 1000, "anna", 41, "user", 3, 100))
+    table.Add(NewSession("4", 1001, "bruno", 42, "user", 4, 300))
+    table
+}
+
+fn setIdle(&table Sessions, id String) void {
+    const taken = table.Take(id)
+    match taken {
+        None: panic("no session " + id)
+        Some(session): {
+            var held = session
+            held.Idle = true
+            table.Put($held)
+        }
+    }
+}
+
+test "the table finds sessions by user and keeps the one on screen" {
+    var table = sampleSessions()
+    expect(table.Len() == 4)
+    const ids = table.IDs()
+    expect(ids.Len() == 4 && ids.At(0) == "2" && ids.At(3) == "c0")
+    expect(table.ForUser(1000) == "3")
+    expect(table.ForUser(7) == "")
+    expect(table.OwnedBy(1001) && !table.OwnedBy(5))
+
+    const first = table.Activate("2")
+    expect(first.Changed && first.Previous == "" && first.Next == "2")
+    expect(table.ForUser(1000) == "2")
+    const display = table.Activate("c0")
+    expect(display.Previous == "2" && display.Next == "c0")
+    const back = table.Activate("2")
+    expect(back.Previous == "" && back.Next == "2")
+    expect(!table.Activate("2").Changed)
+
+    expect(!table.AllIdle())
+    setIdle(&table, "2")
+    setIdle(&table, "3")
+    expect(!table.AllIdle())
+    setIdle(&table, "4")
+    expect(table.AllIdle())
+    var empty = NewSessions()
+    expect(!empty.AllIdle())
+
+    const facts = table.Facts("4")
+    expect(facts.Found && facts.Name == "bruno" && facts.VT == 4 && facts.Idle)
+    expect(!table.Facts("9").Found)
+    const taken = table.Take("3")
+    match taken {
+        None: panic("no session 3")
+        Some(session): expect(session.Leader == 41)
+    }
+    expect(!table.Has("3") && table.Len() == 3)
+}
+
+test "a process belongs to the session one of its ancestors leads" {
+    var base = configured("TMPDIR")
+    if base == "" {
+        base = "/tmp"
+    }
+    const proc = fs.CreateTempDirectory(base, "proc-") else {
+        panic("cannot create a directory")
+    }
+    discard sysfiles.MakeDirectories(proc + "/50")
+    discard sysfiles.MakeDirectories(proc + "/45")
+    discard sysfiles.MakeDirectories(proc + "/40")
+    discard sysfiles.Put(proc + "/50/stat", "50 (a (b) c) S 45 50 50 0")
+    discard sysfiles.Put(proc + "/45/stat", "45 (sh) S 40 45 45 0")
+    discard sysfiles.Put(proc + "/40/stat", "40 (compositor) S 1 40 40 0")
+    discard sysfiles.Put(proc + "/50/status", "Name:\tx\nUid:\t1000\t1000\t1000\t1000\n")
+    var table = sampleSessions()
+    expect(table.ForProcess(proc, 50) == "2")
+    expect(table.ForProcess(proc, 40) == "2")
+    expect(table.ForProcess(proc, 77) == "")
+    expect(ParentOf(proc, 50) == 45)
+    expect(ParentOf(proc, 77) == 0)
+    expect(OwnerOf(proc, 50) == 1000)
+    expect(OwnerOf(proc, 45) == -1)
+}
+
+test "inhibitors hold back what they name until their descriptor goes" {
+    var table = NewSessions()
+    const held = OpenDevice("/dev/null", true)
+    expect(held.Code == 0)
+    table.Inhibit(Inhibitor {
+        What = "shutdown:sleep"
+        Who = "editor"
+        Why = "saving"
+        Mode = "block"
+        UID = 1000
+        PID = 99
+        Descriptor = held.Descriptor
+    })
+    expect(table.Holding("block", "sleep"))
+    expect(table.Holding("block", "shutdown"))
+    expect(!table.Holding("block", "idle"))
+    expect(!table.Holding("delay", "sleep"))
+    const listed = table.Inhibitors()
+    expect(listed.Len() == 1)
+    expect(table.InhibitorDescriptors().Len() == 1)
+    expect(table.Release(held.Descriptor))
+    expect(!table.Release(held.Descriptor))
+    expect(!table.Holding("block", "sleep"))
+}
+
+test "only graphics and input devices are opened for a session" {
+    const refused = OpenSessionDevice("/sys", 1, 3, true)
+    expect(refused.Code == 1 && refused.Reason == "device 1:3 is not a seat device")
+    const missing = OpenSessionDevice("/no/such/sys", 226, 250, true)
+    expect(missing.Code == 2 && missing.Reason == "device 226:250 is not there")
+}
