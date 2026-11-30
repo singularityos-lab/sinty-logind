@@ -1,9 +1,165 @@
 package sinty.login
 
 extern c fn vtCurrentNative() i32 as login_vt_current
+extern c fn vtOpenNative(vt i32) i32 as login_vt_open
+extern c fn vtCloseNative(vt i32) void as login_vt_close
+extern c fn vtSwitchNative(through i32, vt i32) i32 as login_vt_switch
+extern c fn vtAckNative(vt i32, release i32) void as login_vt_ack
+extern c fn vtGraphicsNative(vt i32) i32 as login_vt_graphics
+extern c fn vtTextNative(descriptor i32) void as login_vt_text
+extern c fn deviceOpenNative(path String, follow i32, &descriptor i32) i32 as login_device_open
+extern c fn deviceNumbersNative(path String, &major u32, &minor u32) void as login_device_numbers
+extern c fn drmMasterNative(descriptor i32, set i32) i32 as login_drm_master
+extern c fn revokeNative(descriptor i32, kind i32) void as login_revoke
+extern c fn duplicateNative(descriptor i32) i32 as login_duplicate
+extern c fn inputOpenNative(path String, &descriptor i32) String as login_input_open
+extern c fn keyPressNative(descriptor i32, &code u32) i32 as login_key_press
+extern c fn setRealtimeNative(thread i32, priority i32) i32 as login_set_realtime
+extern c fn setNiceNative(thread i32, nice i32) i32 as login_set_nice
 
 // Returns the terminal the screen shows, or -1 when the machine has
 // none.
 fn CurrentVT() i32 {
     vtCurrentNative()
+}
+
+// Takes a terminal for a display: its switches are announced by the
+// signals SIGUSR1 and SIGUSR2, its keyboard is silenced and it stops
+// drawing text. Returns 0, or the error number of the kernel.
+fn OpenVT(vt i32) i32 {
+    vtOpenNative(vt)
+}
+
+// Gives a terminal back to text.
+fn CloseVT(vt i32) void {
+    vtCloseNative(vt)
+}
+
+// Asks the kernel to show another terminal, through the given one; 0
+// stands for the console. Returns 0, or the error number of the kernel.
+fn SwitchVT(through i32, vt i32) i32 {
+    vtSwitchNative(through, vt)
+}
+
+// Tells the kernel a switch may go on: away from the terminal when
+// `release` is set, onto it otherwise.
+fn AcknowledgeVT(vt i32, release bool) void {
+    var flag = 0
+    if release {
+        flag = 1
+    }
+    vtAckNative(vt, flag)
+}
+
+// Stops a terminal drawing text and returns the descriptor that keeps
+// it so, or -1.
+fn GraphicsVT(vt i32) i32 {
+    vtGraphicsNative(vt)
+}
+
+// Lets a terminal held by `GraphicsVT` draw text again.
+fn TextVT(descriptor i32) void {
+    vtTextNative(descriptor)
+}
+
+// A device opened for a seat: its descriptor, or the error number of the
+// kernel when it could not be opened.
+struct Opened {
+    Descriptor i32
+    Code i32
+}
+
+// Opens a device of a seat to read and write without waiting. With
+// `follow` unset a symbolic link is refused.
+fn OpenDevice(path String, follow bool) Opened {
+    var descriptor i32 = -1
+    var flag = 0
+    if follow {
+        flag = 1
+    }
+    const code = deviceOpenNative(path, flag, &descriptor)
+    Opened { Descriptor = descriptor Code = code }
+}
+
+// The numbers of a character device; `Major` is 0 for anything else.
+struct DeviceNumbers {
+    Major u32
+    Minor u32
+}
+
+// Returns the numbers of the device at a path.
+fn NumbersOf(path String) DeviceNumbers {
+    var major u32 = 0
+    var minor u32 = 0
+    deviceNumbersNative(path, &major, &minor)
+    DeviceNumbers { Major = major Minor = minor }
+}
+
+// Makes a DRM descriptor the master of its device, or stops it being.
+// Returns 0, or the error number of the kernel.
+fn SetMaster(descriptor i32, master bool) i32 {
+    var flag = 0
+    if master {
+        flag = 1
+    }
+    drmMasterNative(descriptor, flag)
+}
+
+// Cuts an input descriptor off its device, so whoever holds a copy
+// reads nothing more; `hidraw` tells the kind of device.
+fn Revoke(descriptor i32, hidraw bool) void {
+    var kind = 0
+    if hidraw {
+        kind = 1
+    }
+    revokeNative(descriptor, kind)
+}
+
+// Returns a second descriptor for the same open file, or -1.
+fn Duplicate(descriptor i32) i32 {
+    duplicateNative(descriptor)
+}
+
+// An input device opened to watch its keys.
+struct Input {
+    // Holds the descriptor to wait on, or -1.
+    Descriptor i32
+    // Holds the name the device gives itself.
+    Name String
+}
+
+// Opens an input device such as `/dev/input/event2`.
+fn OpenInput(path String) Input {
+    var descriptor i32 = -1
+    const name = inputOpenNative(path, &descriptor)
+    Input { Descriptor = descriptor Name = name }
+}
+
+// A key that went down.
+struct KeyPress {
+    Code u32
+    // Tells that a press was read; false when none was waiting.
+    Found bool
+    // Tells that the device went away.
+    Gone bool
+}
+
+// Reads the next key press of an input device, without waiting.
+fn NextKeyPress(descriptor i32) KeyPress {
+    var code u32 = 0
+    const got = keyPressNative(descriptor, &code)
+    KeyPress { Code = code Found = got > 0 Gone = got < 0 }
+}
+
+// Gives a thread the round-robin realtime policy at a priority; its
+// children do not inherit it. Returns 0, or the error number of the
+// kernel.
+fn SetRealtime(thread i32, priority i32) i32 {
+    setRealtimeNative(thread, priority)
+}
+
+// Gives a thread a nice level under the ordinary policy. Returns 0, or
+// the error number of the kernel.
+fn SetNice(thread i32, nice i32) i32 {
+    setNiceNative(thread, nice)
 }
