@@ -1,0 +1,328 @@
+package sinty.logind
+
+import busservice
+import dbus
+import linux
+import sinty.login
+import std.format
+import std.fs
+import std.parse
+import std.text
+import texts
+
+// The session a call is about, or the answer that refuses it.
+struct target {
+    id String
+    found bool
+}
+
+methods Service {
+    // Finds the session a call to a session object is about: the one of
+    // the path, or for `self` and `auto` the caller's own. A refusal is
+    // answered here and nothing is returned.
+    fn sessionOf(&self, call dbus.Message, id String) target {
+        if id != "" {
+            if self.table.Has(id) return target { id = text.Copy(id) found = true }
+            self.bus.Answer(call, loginError(call, "NoSuchSession", "the session is gone"))
+            return target { id = "" found = false }
+        }
+        const pid = self.callerProcess(call)
+        match pid {
+            Err(reason): {
+                self.bus.Answer(call, busservice.Failed(call, reason))
+                target { id = "" found = false }
+            }
+            Ok(process): {
+                const found = self.resolve(process)
+                if found == "" {
+                    const reason = "caller does not belong to a session"
+                    self.bus.Answer(call, loginError(call, "NoSessionForPID", reason))
+                    return target { id = "" found = false }
+                }
+                target { id = found found = true }
+            }
+        }
+    }
+
+    // Answers a call to a session object; `id` is empty for `self` and
+    // `auto`.
+    fn callSession(&self, call dbus.Message, id String) void {
+        const member = text.Copy(call.Member)
+        if member == "PauseDeviceComplete" {
+            self.bus.Answer(call, dbus.NewReturn(call))
+            return
+        }
+        if member == "SetBrightness" {
+            self.bus.Answer(call, self.setBrightness(call))
+            return
+        }
+        const found = self.sessionOf(call, id)
+        if !found.found return
+        const args = argumentsOf(call)
+        const session = text.Copy(found.id)
+        if member == "TakeDevice" {
+            self.takeDevice(call, session, u32Of(args.At(0)), u32Of(args.At(1)))
+            return
+        }
+        const reply = self.sessionCall(call, session, member, args)
+        self.bus.Answer(call, $reply)
+    }
+
+    fn sessionCall(
+        &self,
+        call dbus.Message,
+        session String,
+        member String,
+        args texts.List
+    ) own dbus.Message {
+        const path = login.SessionPath(session)
+        if member == "TakeControl" return self.takeControl(call, session, args.At(0) == "true")
+        if member == "ReleaseControl" return self.releaseControl(call, session)
+        if member == "ReleaseDevice" {
+            return self.releaseDevice(call, session, u32Of(args.At(0)), u32Of(args.At(1)))
+        }
+        if member == "Activate" return self.activate(call, session)
+        if member == "SetType" {
+            self.amend(session, "type", args.At(0))
+            var values = busservice.NoValues()
+            values.Text("Type", args.At(0))
+            self.changed(path, sessionInterface(), values)
+            return dbus.NewReturn(call)
+        }
+        if member == "SetIdleHint" {
+            const idle = args.At(0) == "true"
+            self.amend(session, "idle", args.At(0))
+            self.changedFlag(path, sessionInterface(), "IdleHint", idle)
+            self.publishIdle()
+            return dbus.NewReturn(call)
+        }
+        if member == "SetLockedHint" {
+            self.amend(session, "locked", args.At(0))
+            self.changedFlag(path, sessionInterface(), "LockedHint", args.At(0) == "true")
+            return dbus.NewReturn(call)
+        }
+        if member == "Lock" || member == "Unlock" {
+            self.bus.Announce(dbus.NewSignal(path, sessionInterface(), member))
+            return dbus.NewReturn(call)
+        }
+        self.terminate(call, session)
+    }
+
+    // Changes what the table keeps of a session: its type, or whether it
+    // is idle or locked.
+    fn amend(&self, session String, field String, value String) void {
+        const taken = self.table.Take(session)
+        match taken {
+            None: {}
+            Some(found): {
+                var held = found
+                if field == "type" {
+                    held.Type = text.Copy(value)
+                }
+                if field == "idle" {
+                    held.Idle = value == "true"
+                }
+                if field == "locked" {
+                    held.Locked = value == "true"
+                }
+                self.table.Put($held)
+            }
+        }
+    }
+
+    fn takeControl(&self, call dbus.Message, session String, force bool) own dbus.Message {
+        const uid = self.callerUser(call) else reason {
+            return busservice.Failed(call, reason)
+        }
+        const facts = self.table.Facts(session)
+        if uid != 0 && uid != facts.UID return denied(call, "TakeControl", uid)
+        const other = facts.Controller != "" && facts.Controller != call.Sender
+        if other && !force {
+            return loginError(call, "DeviceIsTaken", "the session already has a controller")
+        }
+        const taken = self.table.Take(session)
+        match taken {
+            None: {}
+            Some(found): {
+                var held = found
+                held.Controller = text.Copy(call.Sender)
+                self.table.Put($held)
+            }
+        }
+        self.graphics(facts.VT)
+        dbus.NewReturn(call)
+    }
+
+    fn releaseControl(&self, call dbus.Message, session String) own dbus.Message {
+        if self.table.Facts(session).Controller != call.Sender return notInControl(call)
+        const taken = self.table.Take(session)
+        match taken {
+            None: {}
+            Some(found): {
+                var held = found
+                held.CloseDevices()
+                held.Controller = ""
+                self.table.Put($held)
+            }
+        }
+        dbus.NewReturn(call)
+    }
+
+    // Opens a device node for the session controller and hands it out.
+    fn takeDevice(&self, call dbus.Message, session String, major u32, minor u32) void {
+        const facts = self.table.Facts(session)
+        if facts.Controller != call.Sender {
+            self.bus.Answer(call, notInControl(call))
+            return
+        }
+        const taken = self.table.Take(session)
+        const found = match taken {
+            None: {
+                self.bus.Answer(call, notInControl(call))
+                return
+            }
+            Some(value): value
+        }
+        var held = found
+        if held.HasDevice(major, minor) {
+            self.table.Put($held)
+            self.bus.Answer(call, loginError(call, "DeviceIsTaken", "device already taken"))
+            return
+        }
+        const vt = activeVT()
+        const active = vt == 0 || held.VT == 0 || vt == held.VT
+        const opened = login.OpenSessionDevice("/sys", major, minor, active)
+        if opened.Code != 0 {
+            self.table.Put($held)
+            self.bus.Answer(call, busservice.Failed(call, opened.Reason))
+            return
+        }
+        var device = opened.Device
+        const descriptor = device.Descriptor
+        const paused = device.Paused
+        held.PutDevice($device)
+        self.table.Put($held)
+        var reply = dbus.NewReturn(call)
+        const created = dbus.NewEncoder()
+        match created {
+            None: {}
+            Some(encoder): {
+                var body = encoder
+                body.Uint32(0)
+                body.Bool(paused)
+                // A reply that cannot carry its values goes out empty.
+                discard reply.SetArguments("hb", $body)
+            }
+        }
+        if !self.bus.AnswerWith(call, $reply, descriptor) {
+            note("take device: the descriptor could not be handed out")
+        }
+    }
+
+    fn releaseDevice(
+        &self,
+        call dbus.Message,
+        session String,
+        major u32,
+        minor u32
+    ) own dbus.Message {
+        if self.table.Facts(session).Controller != call.Sender return notInControl(call)
+        const taken = self.table.Take(session)
+        match taken {
+            None: {}
+            Some(found): {
+                var held = found
+                const device = held.TakeDevice(major, minor)
+                match device {
+                    None: {}
+                    Some(value): {
+                        var closing = value
+                        closing.Close()
+                    }
+                }
+                self.table.Put($held)
+            }
+        }
+        dbus.NewReturn(call)
+    }
+
+    // Ends a session by stopping the process group of its leader.
+    fn terminate(&self, call dbus.Message, session String) own dbus.Message {
+        const uid = self.callerUser(call) else reason {
+            return busservice.Failed(call, reason)
+        }
+        const facts = self.table.Facts(session)
+        if uid != 0 && (uid < firstPerson() || uid != facts.UID) {
+            return denied(call, "Terminate", uid)
+        }
+        if session == "c0" {
+            return notSupported(call, "the display session cannot be terminated")
+        }
+        killGroup(facts.Leader, 15)
+        self.later(5000000, "kill", format.I32(facts.Leader))
+        dbus.NewReturn(call)
+    }
+
+    // Writes the brightness of a backlight or a light for the user.
+    fn setBrightness(&self, call dbus.Message) own dbus.Message {
+        const uid = self.callerUser(call) else reason {
+            return busservice.Failed(call, reason)
+        }
+        if uid != 0 && uid < firstPerson() return denied(call, "SetBrightness", uid)
+        const args = argumentsOf(call)
+        const subsystem = args.At(0)
+        const name = args.At(1)
+        const kind = subsystem == "backlight" || subsystem == "leds"
+        const strange = name == "" || text.Contains(name, "/") || text.Contains(name, "..")
+        if !kind || strange {
+            return busservice.Refused(call, "invalid brightness target " + subsystem + "/" + name)
+        }
+        const base = "/sys/class/" + subsystem + "/" + name
+        const asked = parse.U64(args.At(2)) else {
+            return busservice.InvalidArguments(call)
+        }
+        var brightness = asked
+        const most = readNumber(base + "/max_brightness")
+        if most >= 0 {
+            const limit = u64.From(most) else {
+                return busservice.InvalidArguments(call)
+            }
+            if brightness > limit {
+                brightness = limit
+            }
+        }
+        const written = login.WriteAttribute(base + "/brightness", format.U64(brightness))
+        if written.Code != 0 {
+            var step = "open"
+            if written.Stage == 2 {
+                step = "write"
+            }
+            const reason = linux.ErrorText(written.Code)
+            return busservice.Failed(call, step + " " + base + "/brightness: " + reason)
+        }
+        dbus.NewReturn(call)
+    }
+}
+
+// Reads a number of at most 32 bits that a file holds, or -1, as
+// `strconv.ParseUint(..., 10, 32)` would accept it.
+fn readNumber(path String) i64 {
+    const content = fs.ReadTextSync(path, 4096) else {
+        return -1
+    }
+    const number = parse.U64(texts.Trim(content)) else {
+        return -1
+    }
+    if number > 4294967295 return -1
+    const fit = i64.From(number) else {
+        return -1
+    }
+    fit
+}
+
+// Sends a signal to the process group a leader heads.
+fn killGroup(leader i32, number i32) void {
+    if leader <= 1 return
+    // A group that is gone needs no signal.
+    discard linux.Signal(0 - leader, number)
+}

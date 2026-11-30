@@ -1,0 +1,840 @@
+package sinty.logind
+
+import busservice
+import dbus
+import linux
+import sinty.login
+import std.format
+import std.fs
+import std.parse
+import std.text
+import sysfiles
+import texts
+
+// A pair of a name and an object path, as the seat lists sessions.
+fn reference(id String, path String) busservice.Shape {
+    var shape = busservice.NewShape("(so)")
+    shape.Text(id)
+    shape.Text(path)
+    shape
+}
+
+// Returns the terminal on screen as the kernel names it, or 0.
+fn activeVT() i32 {
+    vtNumber(sysfiles.Trimmed("/sys/class/tty/tty0/active"))
+}
+
+// Reads the number of a terminal the kernel names, such as `tty2`, or 0.
+fn vtNumber(name String) i32 {
+    var digits = text.Copy(name)
+    if text.StartsWith(digits, "tty") {
+        digits = texts.Slice(digits, 3, text.ByteLen(digits))
+    }
+    leadingNumber(digits)
+}
+
+// Reads the number a text starts with, as `fmt.Sscanf("%d")` does, or 0.
+fn leadingNumber(value String) i32 {
+    var end u64 = 0
+    const size = text.ByteLen(value)
+    if size > 0 && (texts.ByteAt(value, 0) == 43 || texts.ByteAt(value, 0) == 45) {
+        end = 1
+    }
+    while end < size && texts.ByteAt(value, end) >= 48 && texts.ByteAt(value, end) <= 57 {
+        end += 1
+    }
+    const number = parse.I64(texts.Slice(value, 0, end)) else {
+        return 0
+    }
+    const fit = i32.From(number) else {
+        return 0
+    }
+    fit
+}
+
+fn loginError(call dbus.Message, kind String, reason String) own dbus.Message {
+    dbus.NewFailure(call, "org.freedesktop.login1." + kind, reason)
+}
+
+fn notSupported(call dbus.Message, reason String) own dbus.Message {
+    dbus.NewFailure(call, "org.freedesktop.DBus.Error.NotSupported", reason)
+}
+
+fn denied(call dbus.Message, deed String, uid u32) own dbus.Message {
+    busservice.Denied(
+        call,
+        "not authorized to " + deed + " (caller uid " + format.U32(uid) + ")"
+    )
+}
+
+fn notInControl(call dbus.Message) own dbus.Message {
+    loginError(call, "NotInControl", "not the session controller")
+}
+
+fn pathReply(call dbus.Message, path String) own dbus.Message {
+    var shape = busservice.NewShape("o")
+    shape.Text(path)
+    busservice.ShapedReply(call, shape)
+}
+
+// Reads the arguments of a call of a known signature into texts.
+fn argumentsOf(call dbus.Message) texts.List {
+    var out = texts.NewList()
+    const opened = call.Arguments()
+    match opened {
+        None: {}
+        Some(decoder): {
+            var reader = decoder
+            var index u64 = 0
+            const kinds = text.Copy(call.Signature)
+            while index < text.ByteLen(kinds) {
+                const kind = texts.ByteAt(kinds, index)
+                index += 1
+                out.Append(argumentText(&reader, kind))
+            }
+        }
+    }
+    out
+}
+
+fn argumentText(&reader dbus.Decoder, kind u64) String {
+    if kind == 115 || kind == 111 return reader.String()
+    if kind == 98 return format.Bool(reader.Bool())
+    if kind == 117 return format.U32(reader.Uint32())
+    if kind == 105 return format.I32(reader.Int32())
+    if kind == 116 return format.U64(reader.Uint64())
+    if kind == 120 return format.I64(reader.Int64())
+    ""
+}
+
+fn u32Of(value String) u32 {
+    const number = parse.U64(value) else {
+        return 0
+    }
+    const fit = u32.From(number) else {
+        return 0
+    }
+    fit
+}
+
+methods Service {
+    // Sends that a property of an object changed to a new value.
+    fn changed(&self, path String, interface String, values busservice.Values) void {
+        self.bus.Announce(busservice.ChangedSignal(path, interface, values))
+    }
+
+    fn changedFlag(&self, path String, interface String, name String, value bool) void {
+        var values = busservice.NoValues()
+        values.Flag(name, value)
+        self.changed(path, interface, values)
+    }
+
+    fn activeReference(&self) busservice.Shape {
+        const facts = self.table.Facts(self.table.Active)
+        if !facts.Found return reference("", "/")
+        reference(facts.ID, login.SessionPath(facts.ID))
+    }
+
+    fn sessionList(&self) busservice.Shape {
+        const ids = self.table.IDs()
+        var shape = busservice.NewShape("a(so)")
+        shape.Count(ids.Len())
+        var index = 0
+        while index < ids.Len() {
+            shape.Text(ids.At(index))
+            shape.Text(login.SessionPath(ids.At(index)))
+            index += 1
+        }
+        shape
+    }
+
+    // Tells the seat's sessions and the one on screen anew.
+    fn refreshSeat(&self) void {
+        var active = busservice.NoValues()
+        active.Shaped("ActiveSession", self.activeReference())
+        self.changed(seatPath(), seatInterface(), active)
+        var sessions = busservice.NoValues()
+        sessions.Shaped("Sessions", self.sessionList())
+        self.changed(seatPath(), seatInterface(), sessions)
+    }
+
+    fn seatValues(&self) busservice.Values {
+        var values = busservice.NoValues()
+        values.Text("Id", "seat0")
+        values.Flag("CanGraphical", true)
+        values.Flag("CanTTY", true)
+        values.Shaped("ActiveSession", self.activeReference())
+        values.Shaped("Sessions", self.sessionList())
+        values
+    }
+
+    fn managerValues(&self) busservice.Values {
+        var values = busservice.NoValues()
+        values.Flag("IdleHint", self.idle)
+        values.Flag("PreparingForSleep", self.sleeping)
+        values.Flag("PreparingForShutdown", false)
+        values.Flag("Docked", false)
+        values.Text("HandlePowerKey", "poweroff")
+        values.Unsigned("NAutoVTs", 0)
+        values
+    }
+
+    fn sessionValues(&self, id String) busservice.Values {
+        const facts = self.table.Facts(id)
+        var values = busservice.NoValues()
+        var user = busservice.NewShape("(uo)")
+        user.Number(i64.From(facts.UID))
+        user.Text(login.UserPath(facts.UID))
+        const leader = wrapped(facts.Leader)
+        const vt = wrapped(facts.VT)
+        values.Text("Id", facts.ID)
+        values.Shaped("User", user)
+        values.Text("Name", facts.Name)
+        values.Shaped("Seat", reference("seat0", seatPath()))
+        values.Unsigned("VTNr", vt)
+        values.Text("TTY", "tty" + format.I32(facts.VT))
+        values.Text("Display", "")
+        values.Flag("Remote", false)
+        values.Text("Service", "sinty-logind")
+        values.Text("Type", facts.Type)
+        values.Text("Class", facts.Class)
+        values.Unsigned("Leader", leader)
+        values.Flag("Active", facts.Shown)
+        values.Text("State", "online")
+        values.Flag("IdleHint", facts.Idle)
+        values.Flag("LockedHint", facts.Locked)
+        values.Long("Timestamp", facts.Started)
+        values
+    }
+
+    // Records that a session property changed and tells the bus.
+    fn setShown(&self, id String, active bool) void {
+        const taken = self.table.Take(id)
+        match taken {
+            None: {}
+            Some(session): {
+                var held = session
+                held.Shown = active
+                self.table.Put($held)
+                self.changedFlag(login.SessionPath(id), sessionInterface(), "Active", active)
+            }
+        }
+    }
+
+    // Changes a manager property, telling the bus only when it changed.
+    fn setManagerFlag(&self, name String, value bool) void {
+        if name == "IdleHint" {
+            if self.idle == value return
+            self.idle = value
+        }
+        if name == "PreparingForSleep" {
+            if self.sleeping == value return
+            self.sleeping = value
+        }
+        self.changedFlag(managerPath(), managerInterface(), name, value)
+    }
+
+    fn publishIdle(&self) void {
+        const idle = self.table.AllIdle()
+        self.setManagerFlag("IdleHint", idle)
+    }
+
+    // Makes a session the one on screen.
+    fn setActive(&self, id String) void {
+        const change = self.table.Activate(id)
+        if !change.Changed return
+        if change.Previous != "" && change.Previous != change.Next {
+            self.setShown(change.Previous, false)
+        }
+        if change.Next != "" {
+            self.setShown(change.Next, true)
+        }
+        self.refreshSeat()
+    }
+
+    // Adds a session the greeter started.
+    fn SessionStarted(
+        &self,
+        id String,
+        uid u32,
+        name String,
+        leader i32,
+        class String,
+        vt i32
+    ) void {
+        self.table.Add(login.NewSession(id, uid, name, leader, class, vt, unixMicroseconds()))
+        self.refreshSeat()
+        if class == "user" {
+            self.setActive(id)
+        }
+        var shape = busservice.NewShape("so")
+        shape.Text(id)
+        shape.Text(login.SessionPath(id))
+        self.bus.Announce(
+            busservice.ShapedSignal(managerPath(), managerInterface(), "SessionNew", shape)
+        )
+    }
+
+    // Forgets a session and closes its devices.
+    fn SessionEnded(&self, id String) void {
+        const taken = self.table.Take(id)
+        const wasActive = self.table.Active == id
+        if wasActive {
+            self.table.Active = ""
+        }
+        match taken {
+            None: {
+                return
+            }
+            Some(session): {
+                var held = session
+                held.CloseDevices()
+            }
+        }
+        var shape = busservice.NewShape("so")
+        shape.Text(id)
+        shape.Text(login.SessionPath(id))
+        self.bus.Announce(
+            busservice.ShapedSignal(managerPath(), managerInterface(), "SessionRemoved", shape)
+        )
+        if wasActive && self.table.Has("c0") {
+            self.setActive("c0")
+        }
+        self.refreshSeat()
+        self.publishIdle()
+    }
+
+    // Returns the session of the persistent compositor, starting it for
+    // a process of the display user.
+    fn displaySession(&self, pid u32) String {
+        if self.table.Has("c0") return "c0"
+        const account = login.LookupUser("", self.displayUser)
+        if !account.Found return ""
+        const leader = i32.From(pid) else {
+            return ""
+        }
+        const session = login.NewSession(
+            "c0",
+            account.UID,
+            account.Name,
+            leader,
+            "greeter",
+            self.displayVT,
+            unixMicroseconds()
+        )
+        self.table.Add($session)
+        self.refreshSeat()
+        if self.table.Active == "" {
+            self.setActive("c0")
+        }
+        "c0"
+    }
+
+    // Returns the session a process belongs to, or nothing.
+    fn resolve(&self, pid u32) String {
+        var process i32 = 0
+        const fit = i32.From(pid)
+        match fit {
+            Ok(value): {
+                process = value
+            }
+            Err(error): {
+                return ""
+            }
+        }
+        const led = self.table.ForProcess("/proc", process)
+        if led != "" return led
+        const owner = login.OwnerOf("/proc", process)
+        if owner < 0 return ""
+        const uid = u32.From(owner) else {
+            return ""
+        }
+        if uid == self.greeterUID && self.greeterUID != 0 return self.displaySession(pid)
+        self.table.ForUser(uid)
+    }
+
+    fn callerUser(&self, call dbus.Message) Result<u32, String> {
+        const found = self.bus.ConnectionUser(call.Sender) else error {
+            return .Err(busservice.Describe(error))
+        }
+        .Ok(found)
+    }
+
+    fn callerProcess(&self, call dbus.Message) Result<u32, String> {
+        const found = self.bus.ConnectionProcess(call.Sender) else error {
+            return .Err(busservice.Describe(error))
+        }
+        .Ok(found)
+    }
+
+    // Reports whether the caller may power the machine off or put it to
+    // sleep, and who it is.
+    fn mayPower(&self, call dbus.Message) caller {
+        const found = self.callerUser(call)
+        match found {
+            Err(reason): caller { uid = 0 allowed = false }
+            Ok(uid): {
+                const person = uid == 0 || uid >= firstPerson() || uid == self.greeterUID
+                caller { uid = uid allowed = person }
+            }
+        }
+    }
+
+    // Answers a call to the manager.
+    fn callManager(&self, call dbus.Message) Option<own dbus.Message> {
+        const member = text.Copy(call.Member)
+        const args = argumentsOf(call)
+        if member == "Inhibit" {
+            self.inhibit(call, args)
+            return .None
+        }
+        if text.StartsWith(member, "Can") return .Some(canReply(call, member))
+        const power = member == "Reboot" || member == "PowerOff" || member == "Halt" ||
+            member == "Suspend" || member == "Hibernate"
+        if power return .Some(self.powerCall(call, member))
+        .Some(self.lookupCall(call, member, args))
+    }
+
+    fn powerCall(&self, call dbus.Message, member String) own dbus.Message {
+        if member == "Reboot" return self.power(call, "Reboot", "/bin/reboot\n/sbin/reboot")
+        if member == "Suspend" return self.suspend(call)
+        if member == "Hibernate" return notSupported(call, "hibernation is not available")
+        self.power(call, "PowerOff", "/bin/poweroff\n/sbin/poweroff")
+    }
+
+    // Answers the calls that look sessions, seats and inhibitors up.
+    fn lookupCall(&self, call dbus.Message, member String, args texts.List) own dbus.Message {
+        if member == "GetSession" return self.getSession(call, args.At(0))
+        if member == "GetSessionByPID" return self.getSessionByPID(call, args.At(0))
+        if member == "GetSeat" {
+            const id = args.At(0)
+            const known = id == "seat0" || id == "" || id == "self" || id == "auto"
+            if known return pathReply(call, seatPath())
+            return loginError(call, "NoSuchSeat", "no seat " + id)
+        }
+        if member == "ListSessions" return self.listSessions(call)
+        if member == "ListSeats" {
+            var shape = busservice.NewShape("a(so)")
+            shape.Count(1)
+            shape.Text("seat0")
+            shape.Text(seatPath())
+            return busservice.ShapedReply(call, shape)
+        }
+        self.listInhibitors(call)
+    }
+
+    fn getSession(&self, call dbus.Message, id String) own dbus.Message {
+        const mine = id == "" || id == "self" || id == "auto"
+        if !mine {
+            if !self.table.Has(id) return loginError(call, "NoSuchSession", "no session " + id)
+            return pathReply(call, login.SessionPath(id))
+        }
+        const pid = self.callerProcess(call) else reason {
+            return busservice.Failed(call, reason)
+        }
+        const found = self.resolve(pid)
+        if found == "" {
+            return loginError(call, "NoSessionForPID", "caller does not belong to a session")
+        }
+        pathReply(call, login.SessionPath(found))
+    }
+
+    fn getSessionByPID(&self, call dbus.Message, given String) own dbus.Message {
+        var pid = u32Of(given)
+        if pid == 0 {
+            const asked = self.callerProcess(call) else reason {
+                return busservice.Failed(call, reason)
+            }
+            pid = asked
+        }
+        const found = self.resolve(pid)
+        if found == "" {
+            const reason = "PID " + format.U32(pid) + " does not belong to any known session"
+            return loginError(call, "NoSessionForPID", reason)
+        }
+        pathReply(call, login.SessionPath(found))
+    }
+
+    fn listSessions(&self, call dbus.Message) own dbus.Message {
+        const ids = self.table.IDs()
+        var shape = busservice.NewShape("a(susso)")
+        shape.Count(ids.Len())
+        var index = 0
+        while index < ids.Len() {
+            const facts = self.table.Facts(ids.At(index))
+            index += 1
+            shape.Text(facts.ID)
+            shape.Number(i64.From(facts.UID))
+            shape.Text(facts.Name)
+            shape.Text("seat0")
+            shape.Text(login.SessionPath(facts.ID))
+        }
+        busservice.ShapedReply(call, shape)
+    }
+
+    // Reboots or powers off: the bus is told first, and the command runs
+    // a moment later.
+    fn power(&self, call dbus.Message, deed String, commands String) own dbus.Message {
+        const who = self.mayPower(call)
+        if !who.allowed return denied(call, deed, who.uid)
+        var shape = busservice.NewShape("b")
+        shape.Flag(true)
+        self.bus.Announce(
+            busservice.ShapedSignal(managerPath(), managerInterface(), "PrepareForShutdown", shape)
+        )
+        self.later(200000, "power", commands)
+        dbus.NewReturn(call)
+    }
+
+    fn suspend(&self, call dbus.Message) own dbus.Message {
+        const who = self.mayPower(call)
+        if !who.allowed return denied(call, "Suspend", who.uid)
+        if self.Blocked("sleep") {
+            return loginError(call, "BlockedByInhibitorLock", "sleep is blocked by an application")
+        }
+        self.setManagerFlag("PreparingForSleep", true)
+        self.prepareForSleep(true)
+        const deadline = linux.MonotonicMicroseconds() + 5000000
+        self.later(0, "sleep", format.U64(deadline))
+        dbus.NewReturn(call)
+    }
+
+    fn prepareForSleep(&self, going bool) void {
+        var shape = busservice.NewShape("b")
+        shape.Flag(going)
+        self.bus.Announce(
+            busservice.ShapedSignal(managerPath(), managerInterface(), "PrepareForSleep", shape)
+        )
+    }
+
+    // Goes on with a sleep once no inhibitor delays it any more, or the
+    // time it may wait ran out.
+    fn sleepStep(&self, deadline u64) void {
+        const now = linux.MonotonicMicroseconds()
+        if now < deadline && self.table.Delaying("sleep") {
+            self.later(50000, "sleep", format.U64(deadline))
+            return
+        }
+        const written = login.WriteAttribute("/sys/power/state", "mem")
+        if written.Code != 0 {
+            var step = "open"
+            if written.Stage == 2 {
+                step = "write"
+            }
+            note("suspend: " + step + " /sys/power/state: " + linux.ErrorText(written.Code))
+        }
+        self.setManagerFlag("PreparingForSleep", false)
+        self.prepareForSleep(false)
+        var parts = texts.NewList()
+        const files = texts.Fields(
+            "mem_sleep pm_wakeup_irq suspend_stats/last_hw_sleep suspend_stats/fail " +
+            "suspend_stats/last_failed_dev"
+        )
+        var index = 0
+        while index < files.Len() {
+            const name = files.At(index)
+            index += 1
+            const read = fs.ReadTextSync("/sys/power/" + name, 65536)
+            match read {
+                Err(error): {}
+                Ok(content): parts.Append(name + "=" + texts.Trim(content))
+            }
+        }
+        note("resumed: " + texts.Join(parts, " "))
+    }
+
+    // Hands out a descriptor that holds back sleep or shutdown until it
+    // is closed.
+    fn inhibit(&self, call dbus.Message, args texts.List) void {
+        var uid u32 = 0
+        const user = self.callerUser(call)
+        match user {
+            Ok(value): {
+                uid = value
+            }
+            Err(reason): {}
+        }
+        var pid u32 = 0
+        const process = self.callerProcess(call)
+        match process {
+            Ok(value): {
+                pid = value
+            }
+            Err(reason): {}
+        }
+        const ends = linux.Pipe() else error {
+            self.bus.Answer(call, busservice.Failed(call, "pipe: " + linux.Describe(error)))
+            return
+        }
+        self.table.Inhibit(login.Inhibitor {
+            What = text.Copy(args.At(0))
+            Who = text.Copy(args.At(1))
+            Why = text.Copy(args.At(2))
+            Mode = text.Copy(args.At(3))
+            UID = uid
+            PID = pid
+            Descriptor = ends.Reader
+        })
+        if !self.bus.Watch(ends.Reader, inhibitorToken(ends.Reader)) {
+            note("inhibitor: cannot wait on its descriptor")
+        }
+        var reply = dbus.NewReturn(call)
+        const created = dbus.NewEncoder()
+        match created {
+            None: {}
+            Some(encoder): {
+                var body = encoder
+                body.Uint32(0)
+                // A reply that cannot carry its descriptor goes out empty.
+                discard reply.SetArguments("h", $body)
+            }
+        }
+        if !self.bus.AnswerWith(call, $reply, ends.Writer) {
+            note("inhibitor: the descriptor could not be handed out")
+        }
+        linux.CloseDescriptor(ends.Writer)
+    }
+
+    fn listInhibitors(&self, call dbus.Message) own dbus.Message {
+        var all = self.table.Inhibitors()
+        var shape = busservice.NewShape("a(ssssuu)")
+        shape.Count(all.Len())
+        while all.Len() > 0 {
+            const taken = all.Dequeue()
+            match taken {
+                None: {}
+                Some(item): {
+                    shape.Text(item.What)
+                    shape.Text(item.Who)
+                    shape.Text(item.Why)
+                    shape.Text(item.Mode)
+                    shape.Number(i64.From(item.UID))
+                    shape.Number(i64.From(item.PID))
+                }
+            }
+        }
+        busservice.ShapedReply(call, shape)
+    }
+
+    // Lets an inhibitor go once its descriptor was closed or written.
+    fn inhibitorReleased(&self, descriptor i32) void {
+        self.bus.Forget(descriptor)
+        // An inhibitor released twice is gone already.
+        discard self.table.Release(descriptor)
+    }
+
+    // Answers a call to the seat.
+    fn callSeat(&self, call dbus.Message) own dbus.Message {
+        const args = argumentsOf(call)
+        if call.Member == "SwitchTo" {
+            const uid = self.callerUser(call) else reason {
+                return busservice.Failed(call, reason)
+            }
+            const allowed = uid == 0 || uid >= firstPerson() || uid == self.greeterUID
+            if !allowed return denied(call, "SwitchTo", uid)
+            const vt = u32Of(args.At(0))
+            if vt == 0 || vt > 63 return busservice.Refused(call, "invalid terminal")
+            const terminal = i32.From(vt) else {
+                return busservice.Refused(call, "invalid terminal")
+            }
+            const failure = switchTerminal(terminal)
+            if failure != "" return busservice.Failed(call, failure)
+            return dbus.NewReturn(call)
+        }
+        const id = args.At(0)
+        if !self.table.Has(id) return loginError(call, "NoSuchSession", "no session " + id)
+        self.activate(call, id)
+    }
+
+    // Brings a session to the screen.
+    fn activate(&self, call dbus.Message, id String) own dbus.Message {
+        const facts = self.table.Facts(id)
+        if facts.VT > 0 && activeVT() != facts.VT {
+            const failure = switchTerminal(facts.VT)
+            if failure != "" return busservice.Failed(call, failure)
+        }
+        self.setActive(id)
+        dbus.NewReturn(call)
+    }
+
+    // Puts the terminal of a session in graphics mode, once.
+    fn graphics(&self, vt i32) void {
+        if vt <= 0 return
+        if self.termDescriptor >= 0 && self.termVT == vt return
+        const descriptor = login.GraphicsVT(vt)
+        if descriptor < 0 return
+        if self.termDescriptor >= 0 {
+            linux.CloseDescriptor(self.termDescriptor)
+        }
+        self.termDescriptor = descriptor
+        self.termVT = vt
+    }
+
+    // Follows a switch of the terminal on screen: the display session's
+    // devices are taken away or given back.
+    fn vtChanged(&self, vt i32) void {
+        const display = self.table.Facts("c0")
+        if !display.Found return
+        if vt == display.VT {
+            self.resumeDisplay()
+            return
+        }
+        self.pauseDisplay()
+    }
+
+    fn pauseDisplay(&self) void {
+        const taken = self.table.Take("c0")
+        match taken {
+            None: {}
+            Some(session): {
+                var held = session
+                var changes = held.PauseDevices()
+                self.table.Put($held)
+                while changes.Len() > 0 {
+                    const next = changes.Dequeue()
+                    match next {
+                        None: {}
+                        Some(change): self.pauseSignal(change)
+                    }
+                }
+                self.setShown("c0", false)
+            }
+        }
+    }
+
+    fn pauseSignal(&self, change login.DeviceChange) void {
+        var shape = busservice.NewShape("uus")
+        shape.Number(i64.From(change.Major))
+        shape.Number(i64.From(change.Minor))
+        shape.Text(change.Kind)
+        self.bus.Announce(
+            busservice.ShapedSignal(
+                login.SessionPath("c0"),
+                sessionInterface(),
+                "PauseDevice",
+                shape
+            )
+        )
+    }
+
+    fn resumeDisplay(&self) void {
+        const taken = self.table.Take("c0")
+        match taken {
+            None: {}
+            Some(session): {
+                var held = session
+                var failures = texts.NewList()
+                var changes = held.ResumeDevices("/sys", &failures)
+                self.table.Put($held)
+                var index = 0
+                while index < failures.Len() {
+                    note(failures.At(index))
+                    index += 1
+                }
+                while changes.Len() > 0 {
+                    const next = changes.Dequeue()
+                    match next {
+                        None: {}
+                        Some(change): self.resumeSignal(change)
+                    }
+                }
+                self.setShown("c0", true)
+            }
+        }
+    }
+
+    fn resumeSignal(&self, change login.DeviceChange) void {
+        var signal = dbus.NewSignal(login.SessionPath("c0"), sessionInterface(), "ResumeDevice")
+        const created = dbus.NewEncoder()
+        match created {
+            None: {}
+            Some(encoder): {
+                var body = encoder
+                body.Uint32(change.Major)
+                body.Uint32(change.Minor)
+                body.Uint32(0)
+                // A signal that cannot carry its values goes out empty.
+                discard signal.SetArguments("uuh", $body)
+            }
+        }
+        const sent = self.bus.SendWith($signal, change.Descriptor)
+        match sent {
+            Ok(serial): {}
+            Err(error): note("resume: " + busservice.Describe(error))
+        }
+    }
+
+    // Takes back the devices of every session a bus name controlled,
+    // once the name has no owner.
+    fn ownerLeft(&self, name String) void {
+        const controlled = self.table.ControlledBy(name)
+        var index = 0
+        while index < controlled.Len() {
+            const taken = self.table.Take(controlled.At(index))
+            index += 1
+            match taken {
+                None: {}
+                Some(session): {
+                    var held = session
+                    held.CloseDevices()
+                    held.Controller = ""
+                    self.table.Put($held)
+                }
+            }
+        }
+    }
+}
+
+// Turns a number of 32 bits into the unsigned one with the same bits, as
+// Go's `uint32(...)` does.
+fn wrapped(value i32) u32 {
+    var wide = i64.From(value)
+    if wide < 0 {
+        wide += 4294967296
+    }
+    const fit = u32.From(wide) else {
+        return 0
+    }
+    fit
+}
+
+// Answers whether the machine can power off, reboot or sleep.
+fn canReply(call dbus.Message, member String) own dbus.Message {
+    const plain = member == "CanReboot" || member == "CanPowerOff" || member == "CanHalt"
+    if plain return busservice.TextReply(call, "yes")
+    if member != "CanSuspend" return busservice.TextReply(call, "na")
+    const states = sysfiles.Trimmed("/sys/power/state")
+    var answer = "na"
+    if text.Contains(states, "mem") {
+        answer = "yes"
+    }
+    busservice.TextReply(call, answer)
+}
+
+// What is known of who made a call.
+struct caller {
+    uid u32
+    allowed bool
+}
+
+// Shows a terminal through the console, telling a failure as Go does.
+fn switchTerminal(vt i32) String {
+    const outcome = login.ActivateVT(vt)
+    if outcome.Code == 0 return ""
+    if outcome.Stage == 1 return "open /dev/tty0: " + linux.ErrorText(outcome.Code)
+    linux.ErrorText(outcome.Code)
+}
+
+// The token an inhibitor's descriptor wakes the loop with.
+fn inhibitorToken(descriptor i32) u64 {
+    tokenFor(4, descriptor)
+}
+
+// Makes the token of a descriptor of some kind: the kind in the high
+// part, the descriptor below.
+fn tokenFor(kind u64, descriptor i32) u64 {
+    const number = u64.From(descriptor) else {
+        return 0
+    }
+    kind * 65536 + number
+}

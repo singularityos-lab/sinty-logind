@@ -1,0 +1,912 @@
+package sinty.logind
+
+import linux
+import sinty.login
+import std.bytes
+import std.collections
+import std.env
+import std.format
+import std.text
+import sysfiles
+import texts
+
+fn greetSocket() String {
+    "/run/sinty-logind/greet.sock"
+}
+
+// A greeter connected to the socket, and the login it is going through.
+struct connection {
+    descriptor i32
+    buffer own bytes.Bytes
+    // Tells that a login is under way, and the user it is for.
+    authenticating bool
+    user String
+    transaction login.Transaction
+    // Tells that PAM gave its verdict and the login holds a transaction
+    // a session can start from.
+    finished bool
+    // Tells that an answer from PAM is awaited before reading on.
+    waiting bool
+}
+
+// A session the greeter asked for, to start once the greeter ends.
+struct pendingSession {
+    transaction login.Transaction
+    user String
+    command texts.List
+    environment texts.List
+}
+
+// The session that runs now.
+struct runningSession {
+    id String
+    // Says what a log line about the session starts with.
+    label String
+    uid u32
+    process i32
+    transaction login.Transaction
+    group login.SessionGroup
+}
+
+// What runs the greeter and the sessions it starts.
+struct greeter {
+    config login.Config
+    listener i32
+    nextID i32
+    backoff u64
+    started u64
+    greeterID String
+    hasPending bool
+    pending pendingSession
+    hasRunning bool
+    running runningSession
+    connections own collections.Queue<own connection>
+    // Holds logins given up while PAM still asked.
+    draining own collections.Queue<login.Transaction>
+    // Holds the users of the sessions logged in, by session.
+    logins sysfiles.Settings
+}
+
+fn newGreeter($config login.Config) own greeter {
+    own greeter {
+        config = config
+        listener = -1
+        nextID = 1
+        backoff = 1000000
+        started = 0
+        greeterID = ""
+        hasPending = false
+        pending = pendingSession {
+            transaction = login.NoTransaction()
+            user = ""
+            command = texts.NewList()
+            environment = texts.NewList()
+        }
+        hasRunning = false
+        running = runningSession {
+            id = ""
+            label = ""
+            uid = 0
+            process = 0
+            transaction = login.NoTransaction()
+            group = login.NoGroup()
+        }
+        connections = collections.NewQueue<own connection>()
+        draining = collections.NewQueue<login.Transaction>()
+        logins = sysfiles.NoSettings()
+    }
+}
+
+// Joins the bytes that waited with the ones that came.
+fn joined(first bytes.Bytes, second bytes.Bytes) own bytes.Bytes {
+    const head = first.Len() else {
+        return bytes.FromText("")
+    }
+    const tail = second.Len() else {
+        return bytes.FromText("")
+    }
+    const size = head + tail
+    const opened = bytes.NewBuilder(size + 1) else {
+        return bytes.FromText("")
+    }
+    var builder = opened
+    builder.Write(first) else {
+        return bytes.FromText("")
+    }
+    builder.Write(second) else {
+        return bytes.FromText("")
+    }
+    const done = builder.Finish() else {
+        return bytes.FromText("")
+    }
+    done
+}
+
+// Reads a length the machine wrote in its own byte order, low byte
+// first on every machine the system runs on.
+fn frameLength(data bytes.Bytes) u64 {
+    var out u64 = 0
+    var index u64 = 4
+    while index > 0 {
+        index -= 1
+        const value = data.At(index) else {
+            return 0
+        }
+        out = out * 256 + value
+    }
+    out
+}
+
+// Builds a message for a greeter: its length, then the JSON text.
+fn framed(message String) own bytes.Bytes {
+    const size = text.ByteLen(message)
+    const opened = bytes.NewBuilder(size + 5) else {
+        return bytes.FromText("")
+    }
+    var builder = opened
+    var left = size
+    var index = 0
+    while index < 4 {
+        builder.WriteByte(left % 256) else {
+            return bytes.FromText("")
+        }
+        left = left / 256
+        index += 1
+    }
+    builder.Write(bytes.FromText(message)) else {
+        return bytes.FromText("")
+    }
+    const done = builder.Finish() else {
+        return bytes.FromText("")
+    }
+    done
+}
+
+// Writes all of some bytes, or reports that the peer is gone.
+fn writeAll(descriptor i32, data bytes.Bytes) bool {
+    const copied = data.Copy() else {
+        return false
+    }
+    var rest = copied
+    while true {
+        const size = rest.Len() else {
+            return false
+        }
+        if size == 0 return true
+        const written = linux.WriteSome(descriptor, rest) else {
+            return false
+        }
+        if written == 0 return false
+        const after = rest.Slice(written, size) else {
+            return false
+        }
+        rest = after
+    }
+    false
+}
+
+// Finds an executable in the directories of `PATH`, as Go's `LookPath`
+// does, or returns nothing.
+fn lookPath(name String) String {
+    var directories = ""
+    const read = env.Get("PATH")
+    match read {
+        Err(error): {}
+        Ok(found): match found {
+            None: {}
+            Some(value): {
+                directories = text.Copy(value)
+            }
+        }
+    }
+    const list = texts.Split(directories, 58)
+    var index = 0
+    while index < list.Len() {
+        var directory = list.At(index)
+        index += 1
+        if directory == "" {
+            directory = "."
+        }
+        const path = directory + "/" + name
+        const status = linux.Status(path)
+        match status {
+            Err(error): {}
+            Ok(found): {
+                if !found.IsDirectory() && (found.Mode & 73) != 0 {
+                    return path
+                }
+            }
+        }
+    }
+    ""
+}
+
+// Returns the directory a program of a user starts in: the home when it
+// is there, the root otherwise.
+fn startDirectory(home String) String {
+    const status = linux.Status(home)
+    match status {
+        Ok(found): text.Copy(home)
+        Err(error): "/"
+    }
+}
+
+fn copyList(list texts.List) texts.List {
+    var out = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        out.Append(text.Copy(list.At(index)))
+        index += 1
+    }
+    out
+}
+
+fn nulJoined(list texts.List) String {
+    var out = ""
+    var index = 0
+    while index < list.Len() {
+        out += list.At(index) + "\0"
+        index += 1
+    }
+    out
+}
+
+methods Service {
+    // Opens the greeter socket and starts the initial session or the
+    // greeter. Returns why it could not, or nothing.
+    fn startGreeting(&self) String {
+        const outcome = login.ListenAt(greetSocket(), 384, -1)
+        if outcome.Code != 0 return listenFailure(greetSocket(), outcome)
+        self.greeting.listener = outcome.Descriptor
+        if !self.bus.Watch(outcome.Descriptor, 20) {
+            return "ipc: cannot wait on the socket"
+        }
+        const initial = self.greeting.config.HasInitial &&
+            self.greeting.config.InitialCommand != ""
+        if initial {
+            self.startInitial()
+            return ""
+        }
+        self.loopGreeter()
+        ""
+    }
+
+    fn newID(&self) String {
+        const id = format.I32(self.greeting.nextID)
+        self.greeting.nextID += 1
+        id
+    }
+
+    fn startInitial(&self) void {
+        const user = text.Copy(self.greeting.config.InitialUser)
+        const transaction = login.OpenTransaction(user)
+        if !transaction.Started() {
+            note("initial session: pam_start failed")
+            self.loopGreeter()
+            return
+        }
+        var command = texts.NewList()
+        command.Append("/bin/sh")
+        command.Append("-c")
+        command.Append(text.Copy(self.greeting.config.InitialCommand))
+        const failure = self.runSession(
+            transaction,
+            user,
+            command,
+            texts.NewList(),
+            "initial session"
+        )
+        if failure != "" {
+            note("initial session: " + failure)
+            self.loopGreeter()
+        }
+    }
+
+    // Starts the greeter, or what comes after it when it cannot start.
+    fn loopGreeter(&self) void {
+        self.greeting.started = linux.MonotonicMicroseconds()
+        const failure = self.runGreeter()
+        if failure != "" {
+            note("greeter: " + failure)
+            self.afterGreeter()
+        }
+    }
+
+    // Starts the greeter as its user. Returns why it could not, or
+    // nothing.
+    fn runGreeter(&self) String {
+        const name = text.Copy(self.greeting.config.DefaultUser)
+        const account = login.LookupUser("", name)
+        if !account.Found return "user: unknown user " + name
+        var lists = texts.NewList()
+        lists.Append(login.BaseEnvironment(account))
+        lists.Append(
+            "GREETD_SOCK=" + greetSocket() + "\nXDG_SESSION_CLASS=greeter\n" +
+            "XDG_SESSION_TYPE=wayland\nXDG_SEAT=seat0\nXDG_VTNR=" +
+            format.I32(self.greeting.config.VT)
+        )
+        const environment = login.MergeEnvironment(lists)
+        const owned = login.ChangeOwner(greetSocket(), account.UID, account.GID)
+        if owned != 0 return "chown " + greetSocket() + ": " + linux.ErrorText(owned)
+        var program = linux.NewProgram(
+            "/bin/sh",
+            "/bin/sh\0-c\0" + self.greeting.config.DefaultCommand + "\0"
+        )
+        program.Environment = nulJoined(environment)
+        program.Directory = startDirectory(account.Home)
+        program.Output = 2
+        program.Error = 2
+        program.NewSession = true
+        program.HasIdentity = true
+        program.User = account.UID
+        program.Group = account.GID
+        program.Groups = text.Copy(account.Groups)
+        const started = linux.Start(program) else error {
+            return "fork/exec /bin/sh: " + linux.ErrorText(linux.ErrorNumber(error))
+        }
+        const id = self.newID()
+        self.greeting.greeterID = text.Copy(id)
+        self.children.Enqueue(child { process = started role = "greeter" value = text.Copy(id) })
+        self.track(id, account.UID, account.Name, started, "greeter")
+        ""
+    }
+
+    // Goes on once the greeter ended: the session it asked for, or the
+    // greeter again after a pause that grows while it keeps failing.
+    fn afterGreeter(&self) void {
+        if self.greeting.hasPending {
+            self.greeting.hasPending = false
+            const transaction = self.greeting.pending.transaction
+            self.greeting.pending.transaction = login.NoTransaction()
+            const user = text.Copy(self.greeting.pending.user)
+            const command = copyList(self.greeting.pending.command)
+            const environment = copyList(self.greeting.pending.environment)
+            self.greeting.backoff = 1000000
+            const failure = self.runSession(
+                transaction,
+                user,
+                command,
+                environment,
+                "session for " + user
+            )
+            if failure != "" {
+                note("session for " + user + ": " + failure)
+                self.loopGreeter()
+            }
+            return
+        }
+        const ran = linux.MonotonicMicroseconds() - self.greeting.started
+        if ran < 5000000 {
+            self.later(self.greeting.backoff, "greeter", "")
+            if self.greeting.backoff < 30000000 {
+                self.greeting.backoff *= 2
+            }
+            return
+        }
+        self.greeting.backoff = 1000000
+        self.loopGreeter()
+    }
+
+    // Records a session that started: login1 learns of it and a user
+    // login goes to the sealed log.
+    fn track(&self, id String, uid u32, name String, leader i32, class String) void {
+        const vt = self.greeting.config.VT
+        self.SessionStarted(id, uid, name, leader, class, vt)
+        if class != "user" return
+        self.greeting.logins.Set(id, format.U32(uid))
+        var values = texts.NewList()
+        values.Append(format.U32(uid))
+        values.Append(format.I32(vt))
+        // A machine without a sealed log has nowhere to put the event.
+        discard self.sealed.LogValues("login", values)
+    }
+
+    fn untrack(&self, id String) void {
+        self.SessionEnded(id)
+        const uid = self.greeting.logins.Get(id)
+        if uid == "" return
+        self.greeting.logins.Unset(id)
+        // A machine without a sealed log has nowhere to put the event.
+        discard self.sealed.LogValue("logout", u64Of(uid))
+    }
+
+    // Opens a PAM session for a user and starts its command in it.
+    // Returns why it could not, or nothing; the transaction is ended
+    // either way once the session is over.
+    fn runSession(
+        &self,
+        given login.Transaction,
+        user String,
+        command texts.List,
+        extra texts.List,
+        label String
+    ) String {
+        var transaction = given
+        const account = login.LookupUser("", user)
+        if !account.Found {
+            transaction.End()
+            return "user: unknown user " + user
+        }
+        const id = self.newID()
+        const vt = format.I32(self.greeting.config.VT)
+        // A variable PAM refuses leaves the session without it.
+        discard transaction.PutEnv("XDG_SESSION_TYPE", "wayland")
+        discard transaction.PutEnv("XDG_SESSION_CLASS", "user")
+        discard transaction.PutEnv("XDG_SEAT", "seat0")
+        discard transaction.PutEnv("XDG_VTNR", vt)
+        discard transaction.PutEnv("XDG_SESSION_ID", id)
+        if transaction.Establish() != 0 {
+            const reason = transaction.Reason()
+            transaction.End()
+            return "credentials: " + reason
+        }
+        if transaction.OpenSession() != 0 {
+            const reason = transaction.Reason()
+            // Credentials that cannot be deleted go with the transaction.
+            discard transaction.Delete()
+            transaction.End()
+            return "open session: " + reason
+        }
+        if command.Len() == 0 {
+            closeTransaction(&transaction)
+            return "empty session command"
+        }
+        var lists = texts.NewList()
+        lists.Append(login.BaseEnvironment(account))
+        lists.Append(transaction.Environment())
+        lists.Append(texts.Join(extra, "\n"))
+        const environment = login.MergeEnvironment(lists)
+        var path = text.Copy(command.At(0))
+        if !text.Contains(path, "/") {
+            const found = lookPath(path)
+            if found == "" {
+                closeTransaction(&transaction)
+                return "exec: \"" + path + "\": executable file not found in $PATH"
+            }
+            path = found
+        }
+        var program = linux.NewProgram(path, nulJoined(command))
+        program.Environment = nulJoined(environment)
+        program.Directory = startDirectory(account.Home)
+        program.Output = 2
+        program.Error = 2
+        program.NewSession = true
+        program.HasIdentity = true
+        program.User = account.UID
+        program.Group = account.GID
+        program.Groups = text.Copy(account.Groups)
+        const group = login.PrepareGroup("/sys/fs/cgroup", account.UID, account.GID, id)
+        var directory = -1
+        if !group.Made {
+            note("session " + id + ": no cgroup: " + group.Reason)
+        } else {
+            const opened = linux.OpenDirectory(group.Path)
+            match opened {
+                Ok(descriptor): {
+                    directory = descriptor
+                }
+                Err(error): {}
+            }
+        }
+        program.Cgroup = directory
+        const started = linux.Start(program)
+        if directory >= 0 {
+            linux.CloseDescriptor(directory)
+        }
+        const process = match started {
+            Ok(value): value
+            Err(error): {
+                closeTransaction(&transaction)
+                return "fork/exec " + path + ": " + linux.ErrorText(linux.ErrorNumber(error))
+            }
+        }
+        self.children.Enqueue(child { process = process role = "session" value = text.Copy(id) })
+        self.track(id, account.UID, account.Name, process, "user")
+        self.greeting.hasRunning = true
+        self.greeting.running = runningSession {
+            id = id
+            label = text.Copy(label)
+            uid = account.UID
+            process = process
+            transaction = transaction
+            group = group
+        }
+        ""
+    }
+
+    // Winds a session up once its command ended.
+    fn sessionEnded(&self, ended linux.Ended) void {
+        if !self.greeting.hasRunning return
+        self.greeting.hasRunning = false
+        const id = text.Copy(self.greeting.running.id)
+        const label = text.Copy(self.greeting.running.label)
+        const process = self.greeting.running.process
+        var transaction = self.greeting.running.transaction
+        self.greeting.running.transaction = login.NoTransaction()
+        const made = self.greeting.running.group.Made
+        const scope = text.Copy(self.greeting.running.group.Path)
+        const slice = text.Copy(self.greeting.running.group.Slice)
+        self.untrack(id)
+        if made {
+            self.greeting.running.group.Thaw()
+        }
+        killGroup(process, 15)
+        if made {
+            self.later(5000000, "release", scope + "\n" + slice)
+        }
+        closeTransaction(&transaction)
+        if !ended.Clean() {
+            note(label + ": " + ended.Text())
+        }
+        self.loopGreeter()
+    }
+
+    fn greeterEnded(&self, id String, ended linux.Ended) void {
+        self.untrack(id)
+        if !ended.Clean() {
+            note("greeter: " + ended.Text())
+        }
+        self.afterGreeter()
+    }
+
+    // Takes in a greeter that connected.
+    fn greeterAccept(&self) void {
+        const accepted = linux.Accept(self.greeting.listener) else error {
+            if !linux.NothingYet(error) {
+                note("ipc: accept: " + linux.Describe(error))
+            }
+            return
+        }
+        const descriptor = accepted.Descriptor
+        self.greeting.connections.Enqueue(own connection {
+            descriptor = descriptor
+            buffer = bytes.FromText("")
+            authenticating = false
+            user = ""
+            transaction = login.NoTransaction()
+            finished = false
+            waiting = false
+        })
+        if !self.bus.Watch(descriptor, tokenFor(2, descriptor)) {
+            self.closeConnection(descriptor)
+        }
+    }
+
+    // Takes out the connection on a descriptor.
+    fn takeConnection(&self, descriptor i32) Option<own connection> {
+        var found Option<own connection> = .None
+        var left = self.greeting.connections.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.greeting.connections.Dequeue()
+            match taken {
+                None: {}
+                Some(item): {
+                    if item.descriptor != descriptor {
+                        self.greeting.connections.Enqueue($item)
+                        continue
+                    }
+                    found = .Some(item)
+                }
+            }
+        }
+        found
+    }
+
+    // Finds the connection whose login waits on a PAM descriptor, or -1.
+    fn connectionAsking(&self, prompts i32) i32 {
+        var found = -1
+        var left = self.greeting.connections.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.greeting.connections.Dequeue()
+            match taken {
+                None: {}
+                Some(item): {
+                    const asking = item.authenticating && item.transaction.Prompts() == prompts
+                    if asking {
+                        found = item.descriptor
+                    }
+                    self.greeting.connections.Enqueue($item)
+                }
+            }
+        }
+        found
+    }
+
+    // Closes a connection and gives up the login it was going through.
+    fn closeConnection(&self, descriptor i32) void {
+        const taken = self.takeConnection(descriptor)
+        self.bus.Forget(descriptor)
+        linux.CloseDescriptor(descriptor)
+        match taken {
+            None: {}
+            Some(item): {
+                var held = item
+                self.cancel(&held)
+            }
+        }
+    }
+
+    // Gives up a login: one that finished ends its transaction, one that
+    // PAM still asks about is told no answer comes.
+    fn cancel(&self, &item connection) void {
+        if !item.authenticating return
+        item.authenticating = false
+        if item.finished {
+            item.transaction.End()
+            return
+        }
+        // A thread that already ended reads no answer.
+        discard item.transaction.GiveUp()
+        const prompts = item.transaction.Prompts()
+        self.greeting.draining.Enqueue(item.transaction)
+        item.transaction = login.NoTransaction()
+        if prompts >= 0 && !self.bus.Watch(prompts, tokenFor(3, prompts)) {
+            note("ipc: cannot wait on a login that was given up")
+        }
+    }
+
+    // Reads what a greeter sent and answers every whole request.
+    fn greeterReadable(&self, descriptor i32) void {
+        const read = linux.ReadSome(descriptor, 65536)
+        const data = match read {
+            Ok(value): value
+            Err(error): {
+                if linux.NothingYet(error) return
+                self.closeConnection(descriptor)
+                return
+            }
+        }
+        const size = data.Len() else {
+            return
+        }
+        if size == 0 {
+            self.closeConnection(descriptor)
+            return
+        }
+        const taken = self.takeConnection(descriptor)
+        match taken {
+            None: {}
+            Some(item): {
+                var held = item
+                held.buffer = joined(held.buffer, data)
+                self.greeting.connections.Enqueue($held)
+                self.serveConnection(descriptor)
+            }
+        }
+    }
+
+    // Handles the requests that wait whole in a connection's buffer,
+    // until one needs an answer from PAM.
+    fn serveConnection(&self, descriptor i32) void {
+        var serving = true
+        while serving {
+            const taken = self.takeConnection(descriptor)
+            const item = match taken {
+                None: {
+                    return
+                }
+                Some(value): value
+            }
+            var held = item
+            const size = held.buffer.Len() else {
+                return
+            }
+            if held.waiting || size < 4 {
+                self.greeting.connections.Enqueue($held)
+                return
+            }
+            const length = frameLength(held.buffer)
+            if length == 0 || length > 65536 {
+                self.greeting.connections.Enqueue($held)
+                self.closeConnection(descriptor)
+                return
+            }
+            if size < 4 + length {
+                self.greeting.connections.Enqueue($held)
+                return
+            }
+            const body = held.buffer.Slice(4, 4 + length) else {
+                return
+            }
+            const rest = held.buffer.Slice(4 + length, size) else {
+                return
+            }
+            held.buffer = rest
+            const content = body.Text() else {
+                self.greeting.connections.Enqueue($held)
+                self.closeConnection(descriptor)
+                return
+            }
+            const request = login.ParseRequest(content)
+            if !request.Valid {
+                self.greeting.connections.Enqueue($held)
+                self.closeConnection(descriptor)
+                return
+            }
+            const reply = self.request(&held, request)
+            self.greeting.connections.Enqueue($held)
+            if reply == "" {
+                self.bus.Forget(descriptor)
+                serving = false
+                continue
+            }
+            serving = self.answer(descriptor, reply)
+        }
+    }
+
+    // Writes an answer to a greeter, closing the connection when it
+    // cannot. Reports whether the connection is still there.
+    fn answer(&self, descriptor i32, reply String) bool {
+        if !writeAll(descriptor, framed(reply)) {
+            self.closeConnection(descriptor)
+            return false
+        }
+        true
+    }
+
+    // Handles one request. Returns the answer, or nothing when it waits
+    // for PAM.
+    fn request(&self, &item connection, request login.Request) String {
+        const kind = text.Copy(request.Kind)
+        if kind == "create_session" {
+            if item.authenticating {
+                return login.ErrorReply("error", "a session is already being configured")
+            }
+            if request.Username == "" return login.ErrorReply("error", "no user name")
+            item.authenticating = true
+            item.finished = false
+            item.user = text.Copy(request.Username)
+            item.transaction = login.Authenticate(request.Username)
+            return self.awaitPAM(&item)
+        }
+        if kind == "post_auth_message_response" {
+            if !item.authenticating || item.finished {
+                return login.ErrorReply("error", "no authentication in progress")
+            }
+            if request.HasResponse {
+                // A thread that already ended reads no answer.
+                discard item.transaction.Answer(request.Response)
+            } else {
+                // A thread that already ended reads no answer.
+                discard item.transaction.GiveUp()
+            }
+            return self.awaitPAM(&item)
+        }
+        if kind == "start_session" {
+            if !item.authenticating || !item.finished || !item.transaction.Started() {
+                return login.ErrorReply("error", "the session is not authenticated")
+            }
+            if request.Command.Len() == 0 return login.ErrorReply("error", "no command")
+            if self.greeting.hasPending {
+                self.greeting.pending.transaction.End()
+            }
+            self.greeting.hasPending = true
+            self.greeting.pending = pendingSession {
+                transaction = item.transaction
+                user = text.Copy(item.user)
+                command = copyList(request.Command)
+                environment = copyList(request.Environment)
+            }
+            item.transaction = login.NoTransaction()
+            item.authenticating = false
+            return login.SuccessReply()
+        }
+        if kind == "cancel_session" {
+            self.cancel(&item)
+            return login.SuccessReply()
+        }
+        login.ErrorReply("error", "unknown request")
+    }
+
+    // Waits for what PAM says next on its descriptor.
+    fn awaitPAM(&self, &item connection) String {
+        const prompts = item.transaction.Prompts()
+        if prompts < 0 {
+            const said = item.transaction.Next()
+            return self.verdict(&item, said)
+        }
+        item.waiting = true
+        if !self.bus.Watch(prompts, tokenFor(3, prompts)) {
+            item.waiting = false
+            const said = item.transaction.Next()
+            return self.verdict(&item, said)
+        }
+        ""
+    }
+
+    // Turns what PAM said into the answer for the greeter.
+    fn verdict(&self, &item connection, said login.Prompt) String {
+        if said.Kind == "done" {
+            item.transaction.Settle()
+            item.finished = true
+            return login.SuccessReply()
+        }
+        if said.Kind == "failed" {
+            item.transaction.End()
+            item.authenticating = false
+            self.loginFailed(item.user)
+            return login.ErrorReply("auth_error", login.LoginFailure(said.Code, said.Text))
+        }
+        login.MessageReply(said.Kind, said.Text)
+    }
+
+    fn loginFailed(&self, user String) void {
+        var uid u64 = 4294967295
+        const account = login.LookupUser("", user)
+        if account.Found {
+            uid = u64.From(account.UID)
+        }
+        // A machine without a sealed log has nowhere to put the event.
+        discard self.sealed.LogValue("login-fail", uid)
+    }
+
+    // Reads what PAM said for a login a greeter waits on, or for one that
+    // was given up.
+    fn pamReadable(&self, prompts i32) void {
+        self.bus.Forget(prompts)
+        const descriptor = self.connectionAsking(prompts)
+        if descriptor < 0 {
+            self.drain(prompts)
+            return
+        }
+        const taken = self.takeConnection(descriptor)
+        match taken {
+            None: {}
+            Some(item): {
+                var held = item
+                const said = held.transaction.Next()
+                const reply = self.verdict(&held, said)
+                held.waiting = false
+                self.greeting.connections.Enqueue($held)
+                if !self.answer(descriptor, reply) return
+                if !self.bus.Watch(descriptor, tokenFor(2, descriptor)) {
+                    self.closeConnection(descriptor)
+                    return
+                }
+                self.serveConnection(descriptor)
+            }
+        }
+    }
+
+    // Lets a login that was given up wind down: every question gets no
+    // answer until PAM gives its verdict.
+    fn drain(&self, prompts i32) void {
+        var left = self.greeting.draining.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.greeting.draining.Dequeue()
+            match taken {
+                None: {}
+                Some(found): {
+                    var transaction = found
+                    if transaction.Prompts() != prompts {
+                        self.greeting.draining.Enqueue(transaction)
+                        continue
+                    }
+                    const said = transaction.Next()
+                    if said.Kind == "done" || said.Kind == "failed" {
+                        transaction.End()
+                        continue
+                    }
+                    // A thread that already ended reads no answer.
+                    discard transaction.GiveUp()
+                    self.greeting.draining.Enqueue(transaction)
+                    if !self.bus.Watch(prompts, tokenFor(3, prompts)) {
+                        note("ipc: cannot wait on a login that was given up")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Closes the PAM session and ends the transaction.
+fn closeTransaction(&transaction login.Transaction) void {
+    // A session PAM cannot close is ended with the transaction.
+    discard transaction.CloseSession()
+    // Credentials that cannot be deleted go with the transaction.
+    discard transaction.Delete()
+    transaction.End()
+}

@@ -1,0 +1,12 @@
+format foundation.package/v1
+name sinty.logind
+version 1.0.0
+language 1
+source src
+dependency sinty.login 1.0.0 path core
+dependency busservice ^0.1.8 registry foundation
+dependency dbus ^0.1.2 registry foundation
+dependency linux ^0.1.23 registry foundation
+dependency sealedlog ^0.1.1 registry foundation
+dependency sysfiles ^0.1.3 registry foundation
+dependency texts ^0.1.2 registry foundation

@@ -1,0 +1,133 @@
+package sinty.logind
+
+import busservice
+import dbus
+import linux
+import sinty.login
+import std.format
+import std.parse
+import std.text
+
+fn u64Of(value String) u64 {
+    const number = parse.U64(value) else {
+        return 0
+    }
+    number
+}
+
+fn i32Of(value String) i32 {
+    const number = parse.I64(value) else {
+        return 0
+    }
+    const fit = i32.From(number) else {
+        return 0
+    }
+    fit
+}
+
+methods Service {
+    // Serves the realtime broker on its own name.
+    fn serveRealtime(&self) void {
+        const owned = self.bus.RequestName(realtimeName(), dbus.DoNotQueue())
+        const primary = match owned {
+            Ok(reply): match reply {
+                PrimaryOwner: true
+                _: false
+            }
+            Err(error): {
+                note("realtime: " + busservice.Describe(error))
+                return
+            }
+        }
+        if !primary {
+            note("realtime: " + realtimeName() + " is owned by another process")
+            return
+        }
+        self.realtimeServed = true
+        note("serving org.freedesktop.RealtimeKit1")
+    }
+
+    // Answers a request for a higher priority.
+    fn callRealtime(&self, call dbus.Message) own dbus.Message {
+        const member = text.Copy(call.Member)
+        const args = argumentsOf(call)
+        const named = member == "MakeThreadRealtimeWithPID" ||
+            member == "MakeThreadHighPriorityWithPID"
+        var process u64 = 0
+        var thread u64 = 0
+        var level = ""
+        if named {
+            process = u64Of(args.At(0))
+            thread = u64Of(args.At(1))
+            level = args.At(2)
+        } else {
+            const pid = self.callerProcess(call) else reason {
+                return busservice.Failed(call, reason)
+            }
+            process = u64.From(pid)
+            thread = u64Of(args.At(0))
+            level = args.At(1)
+        }
+        const realtime = member == "MakeThreadRealtime" || member == "MakeThreadRealtimeWithPID"
+        if realtime return self.raise(call, process, thread, u32Of(level))
+        self.soften(call, process, thread, i32Of(level))
+    }
+
+    fn raise(&self, call dbus.Message, process u64, thread u64, priority u32) own dbus.Message {
+        const most = login.MaxRealtimePriority()
+        if priority < 1 || priority > most {
+            const range = "priority " + format.U32(priority) + " outside 1.." + format.U32(most)
+            return busservice.Denied(call, range)
+        }
+        const uid = self.callerUser(call) else reason {
+            return busservice.Failed(call, reason)
+        }
+        const grant = self.realtime.ForRealtime(
+            uid,
+            process,
+            thread,
+            priority,
+            self.sessionUsers(),
+            linux.MonotonicMicroseconds()
+        )
+        if grant.Failed return busservice.Failed(call, grant.Refusal)
+        if grant.Refusal != "" return busservice.Denied(call, grant.Refusal)
+        const tid = i32.From(grant.Thread) else {
+            return busservice.Denied(call, "invalid process or thread")
+        }
+        const level = i32.From(priority) else {
+            return busservice.Denied(call, "invalid priority")
+        }
+        const code = login.SetRealtime(tid, level)
+        if code != 0 return busservice.Failed(call, linux.ErrorText(code))
+        dbus.NewReturn(call)
+    }
+
+    fn soften(&self, call dbus.Message, process u64, thread u64, nice i32) own dbus.Message {
+        const least = login.MinNiceLevel()
+        if nice < least || nice > 19 {
+            const range = "nice level " + format.I32(nice) + " outside " + format.I32(least) +
+                "..19"
+            return busservice.Denied(call, range)
+        }
+        const uid = self.callerUser(call) else reason {
+            return busservice.Failed(call, reason)
+        }
+        const grant = self.realtime.ForNice(
+            uid,
+            process,
+            thread,
+            nice,
+            self.sessionUsers(),
+            linux.MonotonicMicroseconds()
+        )
+        if grant.Failed return busservice.Failed(call, grant.Refusal)
+        if grant.Refusal != "" return busservice.Denied(call, grant.Refusal)
+        const tid = i32.From(grant.Thread) else {
+            return busservice.Denied(call, "invalid process or thread")
+        }
+        const code = login.SetNice(tid, nice)
+        if code != 0 return busservice.Failed(call, linux.ErrorText(code))
+        dbus.NewReturn(call)
+    }
+}

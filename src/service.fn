@@ -1,0 +1,401 @@
+package sinty.logind
+
+import busservice
+import dbus
+import linux
+import sealedlog
+import sinty.login
+import std.collections
+import std.format
+import std.text
+import sysfiles
+import texts
+
+fn busName() String {
+    "org.freedesktop.login1"
+}
+
+fn managerPath() String {
+    "/org/freedesktop/login1"
+}
+
+fn managerInterface() String {
+    "org.freedesktop.login1.Manager"
+}
+
+fn seatPath() String {
+    "/org/freedesktop/login1/seat/seat0"
+}
+
+fn seatInterface() String {
+    "org.freedesktop.login1.Seat"
+}
+
+fn sessionInterface() String {
+    "org.freedesktop.login1.Session"
+}
+
+fn realtimeName() String {
+    "org.freedesktop.RealtimeKit1"
+}
+
+fn realtimePath() String {
+    "/org/freedesktop/RealtimeKit1"
+}
+
+// The lowest user id of a person rather than a system account.
+fn firstPerson() u32 {
+    1000
+}
+
+// Something the daemon does once its time comes, on a clock that never
+// goes back.
+struct job {
+    at u64
+    // Names the job: `power`, `kill`, `sleep`, `release`, `scan` or
+    // `greeter`.
+    kind String
+    // Holds what the job works on.
+    value String
+}
+
+// A program the daemon started and waits for.
+struct child {
+    process i32
+    // Names what the program is: `greeter`, `session` or `command`.
+    role String
+    // Holds what the role needs: the session of a greeter or a user, the
+    // commands still to try after a command.
+    value String
+}
+
+// The login daemon: the login1 manager, its seat and sessions, the
+// realtime broker, the seat socket, the power button and the greeter.
+struct Service {
+    bus own busservice.Bus
+    sealed sealedlog.Writer
+    table own login.Sessions
+    // Names the user the persistent compositor runs as.
+    displayUser String
+    displayVT i32
+    greeterUID u32
+    // Holds the terminal kept in graphics mode and its descriptor, or -1.
+    termVT i32
+    termDescriptor i32
+    realtime login.Realtime
+    realtimeServed bool
+    idle bool
+    sleeping bool
+    jobs own collections.Queue<job>
+    children own collections.Queue<child>
+    // Holds the descriptor of the signals that tell a child ended.
+    childSignals i32
+    seat own login.SeatServer
+    seatListener i32
+    seatSignals i32
+    vtWatch i32
+    // Holds the input devices watched for the power button and their
+    // descriptors, as numbers.
+    powerPaths texts.List
+    powerDescriptors texts.List
+    scans i32
+    greeting own greeter
+    accounts own accountsHost
+}
+
+fn unixMicroseconds() u64 {
+    linux.ClockMicroseconds()
+}
+
+// Connects to the system bus under the login1 name, trying again every
+// second until it can.
+fn connect($config login.Config, $sealed sealedlog.Writer, childSignals i32) own Service {
+    var attempt = 0
+    while true {
+        const tried = tryConnect()
+        match tried {
+            Ok(bus): {
+                return newService($bus, $config, $sealed, childSignals)
+            }
+            Err(reason): {
+                if attempt % 10 == 0 {
+                    note("system bus not ready: " + reason)
+                }
+            }
+        }
+        attempt += 1
+        linux.Pause(1000)
+    }
+    panic("the bus never came")
+}
+
+// Connects once and takes the login1 name, replacing its owner.
+fn tryConnect() Result<own busservice.Bus, String> {
+    const socket = busservice.SystemSocket()
+    const probe = linux.ConnectLocal(socket, 0) else error {
+        const reason = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err("dial unix " + socket + ": connect: " + reason)
+    }
+    linux.CloseDescriptor(probe)
+    const opened = busservice.Connect(socket) else error {
+        return .Err(busservice.Describe(error))
+    }
+    var bus = opened
+    const owned = bus.RequestName(busName(), 2 + dbus.DoNotQueue())
+    const primary = match owned {
+        Ok(reply): match reply {
+            PrimaryOwner: true
+            _: false
+        }
+        Err(error): {
+            bus.Close()
+            return .Err(busservice.Describe(error))
+        }
+    }
+    if !primary {
+        bus.Close()
+        return .Err(busName() + " is owned by another process")
+    }
+    .Ok(bus)
+}
+
+fn newService(
+    $bus own busservice.Bus,
+    $config login.Config,
+    $sealed sealedlog.Writer,
+    childSignals i32
+) own Service {
+    var greeterUID u32 = 0
+    const display = login.LookupUser("", config.DefaultUser)
+    if display.Found {
+        greeterUID = display.UID
+    }
+    var daemon = own Service {
+        bus = bus
+        sealed = sealed
+        table = login.NewSessions()
+        displayUser = text.Copy(config.DefaultUser)
+        displayVT = config.VT
+        greeterUID = greeterUID
+        termVT = 0
+        termDescriptor = -1
+        realtime = login.NewRealtime("/proc")
+        realtimeServed = false
+        idle = false
+        sleeping = false
+        jobs = collections.NewQueue<job>()
+        children = collections.NewQueue<child>()
+        childSignals = childSignals
+        seat = login.NewSeatServer()
+        seatListener = -1
+        seatSignals = -1
+        vtWatch = -1
+        powerPaths = texts.NewList()
+        powerDescriptors = texts.NewList()
+        scans = 0
+        greeting = newGreeter($config)
+        accounts = noAccounts()
+    }
+    if !daemon.bus.Watch(childSignals, 16) {
+        note("cannot wait on the end of programs")
+    }
+    daemon.watchVT()
+    daemon.watchControllers()
+    daemon
+}
+
+methods Service {
+    // Has the daemon follow the terminal on screen.
+    fn watchVT(&self) void {
+        const descriptor = login.OpenAttribute("/sys/class/tty/tty0/active")
+        if descriptor < 0 return
+        self.vtWatch = descriptor
+        if !self.bus.WatchUrgent(descriptor, 17) {
+            linux.CloseDescriptor(descriptor)
+            self.vtWatch = -1
+        }
+    }
+
+    // Asks the bus to tell when a name loses its owner, so a controller
+    // that went away gives its devices back.
+    fn watchControllers(&self) void {
+        const rule = "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+        if !self.bus.Subscribe(rule) {
+            note("watching bus names: the bus refused the match rule")
+        }
+    }
+
+    // Schedules a job.
+    fn later(&self, delay u64, kind String, value String) void {
+        self.jobs.Enqueue(job {
+            at = linux.MonotonicMicroseconds() + delay
+            kind = text.Copy(kind)
+            value = text.Copy(value)
+        })
+    }
+
+    // Returns how long to wait for the first job, in milliseconds, or -1
+    // when none waits.
+    fn wait(&self) i64 {
+        const now = linux.MonotonicMicroseconds()
+        var first u64 = 0
+        var left = self.jobs.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.jobs.Dequeue()
+            match taken {
+                None: {}
+                Some(item): {
+                    if first == 0 || item.at < first {
+                        first = item.at
+                    }
+                    self.jobs.Enqueue($item)
+                }
+            }
+        }
+        if first == 0 return -1
+        if first <= now return 0
+        const span = i64.From((first - now + 999) / 1000) else {
+            return 60000
+        }
+        span
+    }
+
+    // Takes out the jobs whose time has come, in the order they came.
+    fn dueJobs(&self) own collections.Queue<job> {
+        const now = linux.MonotonicMicroseconds()
+        var out = collections.NewQueue<job>()
+        var left = self.jobs.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.jobs.Dequeue()
+            match taken {
+                None: {}
+                Some(item): {
+                    if item.at <= now {
+                        out.Enqueue($item)
+                    } else {
+                        self.jobs.Enqueue($item)
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // Takes out the child with a process id.
+    fn takeChild(&self, process i32) Option<child> {
+        var found Option<child> = .None
+        var left = self.children.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.children.Dequeue()
+            match taken {
+                None: {}
+                Some(item): {
+                    if item.process != process {
+                        self.children.Enqueue($item)
+                        continue
+                    }
+                    found = .Some(item)
+                }
+            }
+        }
+        found
+    }
+
+    // Lists the process ids of the children, as numbers.
+    fn childProcesses(&self) texts.List {
+        var out = texts.NewList()
+        var left = self.children.Len()
+        while left > 0 {
+            left -= 1
+            const taken = self.children.Dequeue()
+            match taken {
+                None: {}
+                Some(item): {
+                    out.Append(format.I32(item.process))
+                    self.children.Enqueue($item)
+                }
+            }
+        }
+        out
+    }
+
+    // Runs the first of some commands that works, one after the other,
+    // as Go's `exec.Command(...).Run()` tried in turn.
+    fn runFirst(&self, commands texts.List) void {
+        var index = 0
+        while index < commands.Len() {
+            const path = commands.At(index)
+            index += 1
+            const base = sysfiles.Base(path)
+            var program = linux.NewProgram(path, base + "\0")
+            program.Environment = inheritedEnvironment()
+            const started = linux.Start(program)
+            match started {
+                Err(error): {}
+                Ok(process): {
+                    var rest = texts.NewList()
+                    while index < commands.Len() {
+                        rest.Append(commands.At(index))
+                        index += 1
+                    }
+                    self.children.Enqueue(child {
+                        process = process
+                        role = "command"
+                        value = texts.Join(rest, "\n")
+                    })
+                    return
+                }
+            }
+        }
+    }
+
+    // Reports whether a user owns a session on the seat.
+    fn HasSession(&self, uid u32) bool {
+        self.table.OwnedBy(uid)
+    }
+
+    // Lists the users who own a session, as numbers.
+    fn sessionUsers(&self) texts.List {
+        var out = texts.NewList()
+        const ids = self.table.IDs()
+        var index = 0
+        while index < ids.Len() {
+            const facts = self.table.Facts(ids.At(index))
+            index += 1
+            const uid = format.U32(facts.UID)
+            if !out.Contains(uid) {
+                out.Append($uid)
+            }
+        }
+        out
+    }
+
+    // Reports whether an inhibitor that blocks holds back something.
+    fn Blocked(&self, what String) bool {
+        self.table.Holding("block", what)
+    }
+}
+
+// Returns the environment of this process with the system bus named, as
+// the commands a Go program runs inherit it.
+fn inheritedEnvironment() String {
+    const raw = sysfiles.Trimmed("/proc/self/environ")
+    const entries = texts.Split(raw, 0)
+    var out = ""
+    var named = false
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        if entry == "" continue
+        named = named || text.StartsWith(entry, "DBUS_SYSTEM_BUS_ADDRESS=")
+        out += entry + "\0"
+    }
+    if !named {
+        out += "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket\0"
+    }
+    out
+}

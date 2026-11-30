@@ -1,0 +1,26 @@
+format foundation.lock/v1
+root sinty.logind 1.0.0
+target linux
+package busservice 0.1.8 sha256:7eea0e66b15749e4f2728e44f59993634f61f9d08ed0edecb14e62610e588c0e registry foundation
+package dbus 0.1.2 sha256:7ee81d0d92e36acb0e20ea9c0443231f542aa9cddf74f6cef25f1f1d6c86d733 registry foundation
+package linux 0.1.23 sha256:3586ea68a5a32e7b7f9d8f77bb77ad49324ee2d5d2ab43a202f8839f6300535a registry foundation
+package sealedlog 0.1.1 sha256:b1397601ee8319c563d12f28c26121656b8d7ebe832d15b339855b3289b49e86 registry foundation
+package sinty.login 1.0.0 sha256:4b0043c3fa73f260e238a8b7391a809a374c148a683f1043d57db83bacb82fd2 path core
+package sysfiles 0.1.3 sha256:b4b9aa535a41cacf36d60d1e6e827fbe8881a67cfe8a3039564663af054f248e registry foundation
+package texts 0.1.2 sha256:0a6bb89eceb8f0f68af666a9caba70266777d3f7d764fb7c852836b0d3be95af registry foundation
+edge busservice dbus
+edge busservice linux
+edge sealedlog linux
+edge sealedlog texts
+edge sinty.login linux
+edge sinty.login sysfiles
+edge sinty.login texts
+edge sinty.logind busservice
+edge sinty.logind dbus
+edge sinty.logind linux
+edge sinty.logind sealedlog
+edge sinty.logind sinty.login
+edge sinty.logind sysfiles
+edge sinty.logind texts
+edge sysfiles linux
+edge sysfiles texts

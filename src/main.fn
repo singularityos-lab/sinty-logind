@@ -1,0 +1,249 @@
+package sinty.logind
+
+import linux
+import sealedlog
+import sinty.login
+import std.io
+import std.text
+import sysfiles
+import texts
+
+// What the command line asks for.
+struct options {
+    config String
+    noGreeter bool
+    accounts bool
+    interfaces String
+    // Holds why the command line was refused, or nothing.
+    failure String
+    // Tells that only the usage was asked for.
+    help bool
+}
+
+// Returns the name the program was started by, as Go prints it.
+fn programName() String {
+    const line = sysfiles.Trimmed("/proc/self/cmdline")
+    const first = texts.Split(line, 0)
+    if first.Len() == 0 || first.At(0) == "" return "sinty-logind"
+    text.Copy(first.At(0))
+}
+
+fn usage() String {
+    "Usage of " + programName() + ":\n" +
+        "  -account-interfaces string\n" +
+        "    \tdirectory of Accounts extension interface descriptions" +
+        " (default \"/usr/share/accountsservice/interfaces\")\n" +
+        "  -accounts\n" +
+        "    \tserve org.freedesktop.Accounts (default true)\n" +
+        "  -config string\n" +
+        "    \tgreetd configuration file (default \"/etc/greetd/config.toml\")\n" +
+        "  -no-greeter\n" +
+        "    \tserve login1 only, without running the greeter\n"
+}
+
+// Reads a flag value the way Go reads a boolean.
+fn boolean(value String) Option<bool> {
+    const yes = texts.Fields("1 t T true TRUE True")
+    const no = texts.Fields("0 f F false FALSE False")
+    if yes.Contains(value) return .Some(true)
+    if no.Contains(value) return .Some(false)
+    .None
+}
+
+// Reads the arguments the way Go's flag package does: `-name value` or
+// `-name=value` with one dash or two, a boolean without a value, and
+// the first argument that is not a flag ending them.
+fn readOptions(args texts.List) options {
+    var out = options {
+        config = login.DefaultConfigPath()
+        noGreeter = false
+        accounts = true
+        interfaces = "/usr/share/accountsservice/interfaces"
+        failure = ""
+        help = false
+    }
+    var index = 0
+    while index < args.Len() {
+        var name = args.At(index)
+        if text.ByteLen(name) < 2 || !text.StartsWith(name, "-") return out
+        index += 1
+        if name == "--" return out
+        name = withoutDashes(name)
+        if name == "" || text.StartsWith(name, "-") || text.StartsWith(name, "=") {
+            out.failure = "bad flag syntax: " + args.At(index - 1)
+            return out
+        }
+        const halves = texts.Cut(name, "=")
+        var value = ""
+        if halves.Found {
+            name = text.Copy(halves.Before)
+            value = text.Copy(halves.After)
+        }
+        if name == "help" || name == "h" {
+            out.help = true
+            return out
+        }
+        const flags = name == "no-greeter" || name == "accounts"
+        const words = name == "config" || name == "account-interfaces"
+        if !flags && !words {
+            out.failure = "flag provided but not defined: -" + name
+            return out
+        }
+        if flags {
+            setFlag(&out, name, halves.Found, value)
+            if out.failure != "" return out
+            continue
+        }
+        if !halves.Found {
+            if index >= args.Len() {
+                out.failure = "flag needs an argument: -" + name
+                return out
+            }
+            value = args.At(index)
+            index += 1
+        }
+        setWord(&out, name, value)
+    }
+    out
+}
+
+// Drops the one or two dashes a flag starts with.
+fn withoutDashes(arg String) String {
+    var name = texts.Slice(arg, 1, text.ByteLen(arg))
+    if text.StartsWith(name, "-") {
+        name = texts.Slice(name, 1, text.ByteLen(name))
+    }
+    name
+}
+
+// Sets a flag that takes a value.
+fn setWord(&out options, name String, value String) void {
+    if name == "config" {
+        out.config = text.Copy(value)
+    }
+    if name == "account-interfaces" {
+        out.interfaces = text.Copy(value)
+    }
+}
+
+// Sets a flag that takes no value unless one follows `=`.
+fn setFlag(&out options, name String, given bool, value String) void {
+    var set = true
+    if given {
+        const read = boolean(value)
+        match read {
+            None: {
+                out.failure = "invalid boolean value \"" + value + "\" for -" + name +
+                    ": parse error"
+                return
+            }
+            Some(flag): {
+                set = flag
+            }
+        }
+    }
+    if name == "no-greeter" {
+        out.noGreeter = set
+    }
+    if name == "accounts" {
+        out.accounts = set
+    }
+}
+
+// Makes a directory and the ones above it with mode 0755, as Go's
+// `MkdirAll` does. Returns why it could not, or nothing.
+fn makeDirectories(path String) String {
+    const present = linux.Status(path)
+    match present {
+        Ok(status): {
+            if status.IsDirectory() return ""
+            return "mkdir " + path + ": not a directory"
+        }
+        Err(error): {}
+    }
+    const parent = sysfiles.Parent(path)
+    if parent != path && parent != "" && parent != "/" {
+        const above = makeDirectories(parent)
+        if above != "" return above
+    }
+    const code = login.MakeDirectory(path, 493)
+    if code == 0 return ""
+    const again = linux.Status(path)
+    match again {
+        Ok(status): {
+            if status.IsDirectory() return ""
+        }
+        Err(error): {}
+    }
+    "mkdir " + path + ": " + linux.ErrorText(code)
+}
+
+fn note(message String) void {
+    // Nothing can be done about a standard error that is closed.
+    discard io.WriteStderrText("sinty-logind: " + message + "\n")
+}
+
+fn complain(message String) void {
+    // Nothing can be done about a standard error that is closed.
+    discard io.WriteStderrText(message)
+}
+
+fn main(arguments [String]) i32 {
+    var args = texts.NewList()
+    for value in arguments {
+        args.Append(text.Copy(value))
+    }
+    const asked = readOptions(args)
+    if asked.help {
+        complain(usage())
+        return 0
+    }
+    if asked.failure != "" {
+        complain(asked.failure + "\n" + usage())
+        return 2
+    }
+    login.IgnoreBrokenPipes()
+    const sealed = sealedlog.Open("logind")
+    // A machine without a sealed log has nowhere to put the event.
+    discard sealed.Log("start")
+    const loaded = login.LoadConfig(asked.config)
+    const config = match loaded {
+        Ok(found): found
+        Err(reason): {
+            // A machine without a sealed log has nowhere to put the event.
+            discard sealed.LogValue("fail", 1)
+            note("reading " + asked.config + ": " + reason)
+            return 1
+        }
+    }
+    const children = linux.WatchSignals("17") else {
+        note("cannot watch the end of programs")
+        return 1
+    }
+    var daemon = connect($config, $sealed, children)
+    note("serving org.freedesktop.login1")
+    // A machine without a sealed log has nowhere to put the event.
+    discard daemon.sealed.Log("ready")
+    if asked.accounts {
+        daemon.serveAccounts(asked.interfaces)
+    }
+    daemon.serveRealtime()
+    daemon.listenSeat()
+    daemon.watchPowerButton()
+    if !asked.noGreeter {
+        const failure = makeDirectories("/run/sinty-logind")
+        if failure != "" {
+            note(failure)
+            return 1
+        }
+        const refused = daemon.startGreeting()
+        if refused != "" {
+            // A machine without a sealed log has nowhere to put the event.
+            discard daemon.sealed.LogValue("fail", 2)
+            note(refused)
+            return 1
+        }
+    }
+    daemon.serve()
+    0
+}

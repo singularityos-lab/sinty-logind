@@ -1,0 +1,150 @@
+package sinty.logind
+
+import linux
+import sinty.login
+import std.format
+import std.text
+import sysfiles
+import texts
+
+fn seatSocket() String {
+    "/run/seatd.sock"
+}
+
+// Tells why a socket could not be served, in the words of Go's `net`
+// and `os` packages.
+fn listenFailure(path String, outcome login.Outcome) String {
+    const reason = linux.ErrorText(outcome.Code)
+    if outcome.Stage == 1 return "listen unix " + path + ": socket: " + reason
+    if outcome.Stage == 2 return "listen unix " + path + ": bind: " + reason
+    if outcome.Stage == 3 return "listen unix " + path + ": listen: " + reason
+    if outcome.Stage == 4 return "chmod " + path + ": " + reason
+    "chown " + path + ": " + reason
+}
+
+methods Service {
+    // Serves the seat socket libseat connects to, owned by the video
+    // group.
+    fn listenSeat(&self) void {
+        const path = seatSocket()
+        // A directory that cannot be made makes the listen fail below.
+        discard makeDirectories(sysfiles.Parent(path))
+        const outcome = login.ListenAt(path, 504, sysfiles.GroupID("video"))
+        if outcome.Code != 0 {
+            note("seat: " + listenFailure(path, outcome))
+            return
+        }
+        self.seatListener = outcome.Descriptor
+        if !self.bus.Watch(outcome.Descriptor, 18) {
+            note("seat: cannot wait on the socket")
+        }
+        const signals = linux.WatchSignals("10 12") else error {
+            note("seat: cannot watch the terminal signals")
+            return
+        }
+        self.seatSignals = signals
+        if !self.bus.Watch(signals, 19) {
+            note("seat: cannot wait on the terminal signals")
+        }
+    }
+
+    fn seatNotes(&self) void {
+        var index = 0
+        while index < self.seat.Notes.Len() {
+            note(self.seat.Notes.At(index))
+            index += 1
+        }
+        self.seat.Notes = texts.NewList()
+    }
+
+    fn seatAccept(&self) void {
+        const accepted = linux.Accept(self.seatListener) else error {
+            if !linux.NothingYet(error) {
+                note("seat: accept: " + linux.Describe(error))
+            }
+            return
+        }
+        self.seat.Accept(accepted.Descriptor)
+        if !self.bus.Watch(accepted.Descriptor, tokenFor(1, accepted.Descriptor)) {
+            self.seat.Drop(accepted.Descriptor)
+        }
+        self.seatNotes()
+    }
+
+    fn seatReadable(&self, descriptor i32) void {
+        const stays = self.seat.Readable(descriptor)
+        if !stays {
+            self.bus.Forget(descriptor)
+        }
+        self.seatNotes()
+    }
+
+    // Lets the seat follow the terminal switches the kernel signals.
+    fn seatSignal(&self) void {
+        var reading = true
+        while reading {
+            const arrived = linux.NextSignal(self.seatSignals) else error {
+                return
+            }
+            reading = arrived.Number != 0
+            if arrived.Number == 10 {
+                self.seat.Released()
+            }
+            if arrived.Number == 12 {
+                self.seat.Acquired()
+            }
+        }
+        self.seatNotes()
+    }
+
+    // Looks for power buttons now and every five seconds for a minute.
+    fn watchPowerButton(&self) void {
+        self.scans = 0
+        self.later(0, "scan", "")
+    }
+
+    fn scanPowerButtons(&self) void {
+        const names = sysfiles.ChildrenWith("/dev/input", "event")
+        var index = 0
+        while index < names.Len() {
+            const path = "/dev/input/" + names.At(index)
+            index += 1
+            if self.powerPaths.Contains(path) continue
+            const input = login.OpenInput(path)
+            if input.Descriptor < 0 continue
+            if !text.Contains(input.Name, "Power Button") {
+                linux.CloseDescriptor(input.Descriptor)
+                continue
+            }
+            self.powerPaths.Append(text.Copy(path))
+            self.powerDescriptors.Append(format.I32(input.Descriptor))
+            note("watching " + path + " for the power button")
+            if !self.bus.Watch(input.Descriptor, tokenFor(5, input.Descriptor)) {
+                linux.CloseDescriptor(input.Descriptor)
+            }
+        }
+        self.scans += 1
+        if self.scans < 12 {
+            self.later(5000000, "scan", "")
+        }
+    }
+
+    // Reads what a power button sent: a press powers the machine off
+    // unless an application holds the key.
+    fn powerButton(&self, descriptor i32) void {
+        var reading = true
+        while reading {
+            const press = login.NextKeyPress(descriptor)
+            if press.Gone {
+                self.bus.Forget(descriptor)
+                linux.CloseDescriptor(descriptor)
+                return
+            }
+            reading = press.Found
+            if !press.Found || press.Code != 116 continue
+            if self.Blocked("handle-power-key") continue
+            note("power button pressed, powering off")
+            self.runFirst(texts.Split("/bin/poweroff\n/sbin/poweroff", 10))
+        }
+    }
+}

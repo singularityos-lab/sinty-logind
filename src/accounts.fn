@@ -1,0 +1,42 @@
+package sinty.logind
+
+import busservice
+import dbus
+import std.text
+import texts
+
+// The accounts service the daemon serves on the same connection.
+struct accountsHost {
+    served bool
+    interfaces String
+}
+
+fn noAccounts() own accountsHost {
+    own accountsHost { served = false interfaces = "" }
+}
+
+methods accountsHost {
+    // Reports whether an object of the accounts service lives at a path.
+    fn Exports(self, path String) bool {
+        false
+    }
+
+    // Lists the paths of the objects of the accounts service.
+    fn Paths(self) texts.List {
+        texts.NewList()
+    }
+
+    // Answers a call to an object of the accounts service.
+    fn Call(&self, &bus busservice.Bus, call dbus.Message) void {
+        bus.Answer(call, busservice.UnknownMethod(call))
+    }
+}
+
+methods Service {
+    // Serves the accounts service with the interface files of a
+    // directory.
+    fn serveAccounts(&self, interfaces String) void {
+        self.accounts.served = true
+        self.accounts.interfaces = text.Copy(interfaces)
+    }
+}

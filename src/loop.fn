@@ -1,0 +1,199 @@
+package sinty.logind
+
+import busservice
+import dbus
+import linux
+import sinty.login
+import std.text
+import texts
+
+methods Service {
+    // Serves until the bus goes away.
+    fn serve(&self) void {
+        while true {
+            const wake = self.bus.Idle(self.wait())
+            if wake.Ended {
+                note("the system bus closed the connection")
+                return
+            }
+            if wake.Arrived {
+                const read = self.bus.Next()
+                match read {
+                    Ok(message): self.message(message)
+                    Err(error): {
+                        note("bus: " + busservice.Describe(error))
+                        return
+                    }
+                }
+            }
+            if wake.Token != 0 {
+                self.woken(wake.Token)
+            }
+            self.runJobs()
+        }
+    }
+
+    fn message(&self, message dbus.Message) void {
+        if message.IsCall() {
+            self.route(message)
+            return
+        }
+        if !message.IsSignal() return
+        const owners = message.Interface == "org.freedesktop.DBus" &&
+            message.Member == "NameOwnerChanged" && message.Signature == "sss"
+        if !owners return
+        const opened = message.Arguments()
+        match opened {
+            None: {}
+            Some(decoder): {
+                var reader = decoder
+                const name = reader.String()
+                const before = reader.String()
+                const after = reader.String()
+                if after == "" && before != "" {
+                    self.ownerLeft(name)
+                }
+            }
+        }
+    }
+
+    // Handles a descriptor that woke the loop.
+    fn woken(&self, token u64) void {
+        if token == 16 {
+            self.childrenEnded()
+            return
+        }
+        if token == 17 {
+            login.RereadAttribute(self.vtWatch)
+            self.vtChanged(activeVT())
+            return
+        }
+        if token == 18 {
+            self.seatAccept()
+            return
+        }
+        if token == 19 {
+            self.seatSignal()
+            return
+        }
+        if token == 20 {
+            self.greeterAccept()
+            return
+        }
+        const kind = token / 65536
+        const descriptor = i32.From(token % 65536) else {
+            return
+        }
+        if kind == 1 {
+            self.seatReadable(descriptor)
+            return
+        }
+        if kind == 2 {
+            self.greeterReadable(descriptor)
+            return
+        }
+        if kind == 3 {
+            self.pamReadable(descriptor)
+            return
+        }
+        if kind == 4 {
+            self.inhibitorReleased(descriptor)
+            return
+        }
+        if kind == 5 {
+            self.powerButton(descriptor)
+        }
+    }
+
+    // Collects every child that ended and goes on from it.
+    fn childrenEnded(&self) void {
+        var draining = true
+        while draining {
+            const arrived = linux.NextSignal(self.childSignals) else error {
+                draining = false
+                continue
+            }
+            draining = arrived.Number != 0
+        }
+        const processes = self.childProcesses()
+        var index = 0
+        while index < processes.Len() {
+            const process = i32Of(processes.At(index))
+            index += 1
+            const collected = linux.Collect(process)
+            match collected {
+                Err(error): {}
+                Ok(ended): {
+                    if ended.Any() {
+                        self.childEnded(process, ended)
+                    }
+                }
+            }
+        }
+    }
+
+    fn childEnded(&self, process i32, ended linux.Ended) void {
+        const taken = self.takeChild(process)
+        match taken {
+            None: {}
+            Some(item): {
+                if item.role == "greeter" {
+                    self.greeterEnded(item.value, ended)
+                    return
+                }
+                if item.role == "session" {
+                    self.sessionEnded(ended)
+                    return
+                }
+                if !ended.Clean() && item.value != "" {
+                    self.runFirst(texts.Split(item.value, 10))
+                }
+            }
+        }
+    }
+
+    // Runs the jobs whose time has come.
+    fn runJobs(&self) void {
+        var due = self.dueJobs()
+        while due.Len() > 0 {
+            const taken = due.Dequeue()
+            match taken {
+                None: {}
+                Some(item): self.runJob(item)
+            }
+        }
+    }
+
+    fn runJob(&self, item job) void {
+        if item.kind == "power" {
+            self.runFirst(texts.Split(item.value, 10))
+            return
+        }
+        if item.kind == "kill" {
+            killGroup(i32Of(item.value), 9)
+            return
+        }
+        if item.kind == "sleep" {
+            self.sleepStep(u64Of(item.value))
+            return
+        }
+        if item.kind == "release" {
+            const parts = texts.Split(item.value, 10)
+            const group = login.SessionGroup {
+                Path = text.Copy(parts.At(0))
+                Slice = text.Copy(parts.At(1))
+                Made = true
+                Reason = ""
+            }
+            group.Release()
+            return
+        }
+        if item.kind == "scan" {
+            self.scanPowerButtons()
+            return
+        }
+        if item.kind == "greeter" {
+            self.loopGreeter()
+        }
+    }
+}
