@@ -1,0 +1,59 @@
+package sinty.login
+
+import std.env
+import std.format
+import std.fs
+import std.text
+import sysfiles
+import texts
+
+fn configured(name String) String {
+    const read = env.Get(name) else {
+        return ""
+    }
+    match read {
+        None: ""
+        Some(value): text.Copy(value)
+    }
+}
+
+// Returns where the files the tests read are, from the directory the
+// tests run in.
+fn testdata() String {
+    const given = configured("LOGIN_TESTDATA")
+    if given != "" return given
+    "testdata"
+}
+
+test "configurations are read as the reference reads them" {
+    const content = fs.ReadTextSync(testdata() + "/configs.txt", 1048576) else {
+        fail("the configurations cannot be read")
+        return
+    }
+    const expected = fs.ReadTextSync(testdata() + "/configs.out", 1048576) else {
+        fail("the reference cannot be read")
+        return
+    }
+    const body = texts.Slice(content, 0, text.ByteLen(content) - 1)
+    const cases = texts.Split(texts.Replace(body, "\n=====\n", texts.FromCode(30)), 30)
+    var out = ""
+    var index = 0
+    while index < cases.Len() {
+        const read = ParseConfig(cases.At(index))
+        out += format.I32(index) + " vt=" + format.I32(read.VT)
+        out += " command=" + texts.Quoted(read.DefaultCommand)
+        out += " user=" + texts.Quoted(read.DefaultUser)
+        if read.HasInitial {
+            out += " initial command=" + texts.Quoted(read.InitialCommand)
+            out += " user=" + texts.Quoted(read.InitialUser)
+        }
+        out += "\n"
+        index += 1
+    }
+    const stage = configured("LOGIN_STAGE")
+    if stage != "" {
+        // The copy is only there to look at when the comparison fails.
+        discard sysfiles.WriteAtomic(stage, out, 420)
+    }
+    expect(out == expected)
+}

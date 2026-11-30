@@ -1,0 +1,255 @@
+package sinty.login
+
+import std.fs
+import std.parse
+import std.text
+import texts
+
+// What the greeter configuration asks for: the terminal the display
+// runs on, the greeter to run when nobody is logged in, and the session
+// to start once without asking, when there is one.
+struct Config {
+    VT i32
+    // Holds the command of the greeter, run through the shell.
+    DefaultCommand String
+    DefaultUser String
+    // Tells that the file has an `[initial_session]` section.
+    HasInitial bool
+    InitialCommand String
+    InitialUser String
+}
+
+// Returns where the configuration is installed.
+fn DefaultConfigPath() String {
+    "/etc/greetd/config.toml"
+}
+
+fn hexValue(code u64) i64 {
+    var digit u64 = 99
+    if code >= 48 && code <= 57 {
+        digit = code - 48
+    }
+    if code >= 97 && code <= 102 {
+        digit = code - 87
+    }
+    if code >= 65 && code <= 70 {
+        digit = code - 55
+    }
+    if digit == 99 return -1
+    const value = i64.From(digit) else {
+        return -1
+    }
+    value
+}
+
+// A text read out of its quotes, and whether it was well formed.
+struct unquoted {
+    value String
+    valid bool
+}
+
+fn broken() unquoted {
+    unquoted { value = "" valid = false }
+}
+
+// Reads the digits of an escape in a base and returns the code they
+// make, or -1.
+fn escapeCode(inner String, from u64, digits u64, base i64) i64 {
+    if from + digits > text.ByteLen(inner) return -1
+    var value i64 = 0
+    var index u64 = 0
+    while index < digits {
+        const digit = hexValue(texts.ByteAt(inner, from + index))
+        if digit < 0 || digit >= base return -1
+        value = value * base + digit
+        index += 1
+    }
+    value
+}
+
+// Writes a code point as text, or nothing for one that is not valid.
+fn runeText(code i64) String {
+    const surrogate = code >= 55296 && code <= 57343
+    if code < 0 || code > 1114111 || surrogate return ""
+    const point = u64.From(code) else {
+        return ""
+    }
+    texts.FromCode(point)
+}
+
+// What one escape stands for, and where the text goes on after it.
+struct escaped {
+    value String
+    next u64
+    valid bool
+}
+
+fn badEscape() escaped {
+    escaped { value = "" next = 0 valid = false }
+}
+
+// Reads the escape whose letter stands at a position.
+fn readEscape(inner String, at u64) escaped {
+    const letter = texts.ByteAt(inner, at)
+    const plain = text.Find("abfnrtv\\\"", texts.FromCode(letter))
+    match plain {
+        None: {}
+        Some(found): {
+            const position = i32.From(found) else {
+                return badEscape()
+            }
+            const codes = texts.Fields("7 8 12 10 13 9 11 92 34")
+            const meant = parse.U64(codes.At(position)) else {
+                return badEscape()
+            }
+            return escaped { value = texts.FromCode(meant) next = at + 1 valid = true }
+        }
+    }
+    var digits u64 = 0
+    var base i64 = 16
+    var from = at + 1
+    if letter == 120 {
+        digits = 2
+    }
+    if letter == 117 {
+        digits = 4
+    }
+    if letter == 85 {
+        digits = 8
+    }
+    const octal = letter >= 48 && letter <= 55
+    if octal {
+        digits = 3
+        base = 8
+        from = at
+    }
+    if digits == 0 return badEscape()
+    const value = escapeCode(inner, from, digits, base)
+    if value < 0 return badEscape()
+    var written = runeText(value)
+    if (letter == 120 || octal) && value > 127 {
+        written = ""
+    }
+    const kept = written != ""
+    escaped { value = written next = from + digits valid = kept }
+}
+
+// Reads what stands between double quotes the way Go reads a string
+// literal. A byte above 127 written as an escape cannot be kept, so
+// such a text counts as not well formed.
+fn unquoteDouble(inner String) unquoted {
+    var out = ""
+    const size = text.ByteLen(inner)
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(inner, index)
+        if code == 34 || code == 10 return broken()
+        if code != 92 {
+            out += texts.Slice(inner, index, index + 1)
+            index += 1
+            continue
+        }
+        if index + 1 >= size return broken()
+        const read = readEscape(inner, index + 1)
+        if !read.valid return broken()
+        out += read.value
+        index = read.next
+    }
+    unquoted { value = out valid = true }
+}
+
+// Takes a comment and the quotes off a value.
+fn configValue(given String) String {
+    var value = text.Copy(given)
+    const comment = text.Find(value, " #")
+    match comment {
+        None: {}
+        Some(at): {
+            if !text.StartsWith(value, "\"") {
+                value = texts.Trim(texts.Slice(value, 0, at))
+            }
+        }
+    }
+    const size = text.ByteLen(value)
+    if size < 2 return value
+    const double = text.StartsWith(value, "\"") && text.EndsWith(value, "\"")
+    const single = text.StartsWith(value, "'") && text.EndsWith(value, "'")
+    if !double && !single return value
+    const inner = texts.Slice(value, 1, size - 1)
+    if single return inner
+    const read = unquoteDouble(inner)
+    if read.valid return text.Copy(read.value)
+    inner
+}
+
+// Reads a configuration from its text.
+fn ParseConfig(content String) Config {
+    var out = Config {
+        VT = 1
+        DefaultCommand = ""
+        DefaultUser = "greeter"
+        HasInitial = false
+        InitialCommand = ""
+        InitialUser = "root"
+    }
+    var section = ""
+    const lines = texts.Split(content, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        if line == "" || text.StartsWith(line, "#") continue
+        if text.StartsWith(line, "[") && text.EndsWith(line, "]") {
+            section = texts.Trim(texts.Slice(line, 1, text.ByteLen(line) - 1))
+            if section == "initial_session" {
+                out.HasInitial = true
+            }
+            continue
+        }
+        const halves = texts.Cut(line, "=")
+        if !halves.Found continue
+        const key = texts.Trim(halves.Before)
+        const value = configValue(texts.Trim(halves.After))
+        if section == "terminal" && key == "vt" {
+            out.VT = vtNumber(value, out.VT)
+        }
+        if section == "default_session" && key == "command" {
+            out.DefaultCommand = text.Copy(value)
+        }
+        if section == "default_session" && key == "user" {
+            out.DefaultUser = text.Copy(value)
+        }
+        if section == "initial_session" && key == "command" {
+            out.InitialCommand = text.Copy(value)
+        }
+        if section == "initial_session" && key == "user" {
+            out.InitialUser = text.Copy(value)
+        }
+    }
+    out
+}
+
+// Reads a terminal number as Go's `Atoi` does, keeping the one before
+// when it is not a number.
+fn vtNumber(value String, before i32) i32 {
+    var digits = text.Copy(value)
+    if text.StartsWith(digits, "+") {
+        digits = texts.Slice(digits, 1, text.ByteLen(digits))
+        if text.StartsWith(digits, "+") || text.StartsWith(digits, "-") return before
+    }
+    const number = parse.I64(digits) else {
+        return before
+    }
+    const fit = i32.From(number) else {
+        return before
+    }
+    fit
+}
+
+// Reads the configuration file.
+fn LoadConfig(path String) Result<Config, String> {
+    const content = fs.ReadTextSync(path, 1048576) else {
+        return .Err("open " + path + ": cannot read the file")
+    }
+    .Ok(ParseConfig(content))
+}

@@ -1,0 +1,67 @@
+[terminal]
+vt = 7
+
+[default_session]
+command = "singularity-greeter --kiosk"
+user = "greeter"
+
+=====
+# comment
+[terminal]
+vt=2 # second
+[default_session]
+command = cage -s -- greeter # run it
+user='_greeter'
+[initial_session]
+command = "sway"
+user = "mirko"
+
+=====
+[initial_session]
+[default_session]
+command="a \"quoted\" \t tab \\ back \x41 \u00e8 \101 end"
+
+=====
+[default_session]
+command = "bad \q escape"
+user = "half
+[terminal]
+vt = x
+vt = +3
+
+=====
+[ terminal ]
+ vt = "9" 
+[default_session]
+command = 'single # kept'
+user = "with # hash"
+novalue
+= empty key
+
+=====
+
+=====
+[terminal]
+vt = ++2
+[other]
+command = ignored
+[default_session]
+command = "\U0001F600 \xff \777"
+user = ""
+command2 = x
+
+=====
+[default_session]
+command = "crlf"
+user = plain value   
+[initial_session]
+command = ''
+user = "a" # tail
+
+=====
+[terminal]
+vt = -4
+[default_session]
+command = "unterminated
+user = "x"y"
+
