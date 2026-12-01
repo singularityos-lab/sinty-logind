@@ -11,8 +11,7 @@ fn seatSocket() String {
     "/run/seatd.sock"
 }
 
-// Tells why a socket could not be served, in the words of Go's `net`
-// and `os` packages.
+// Tells why a socket could not be served, naming the step that failed.
 fn listenFailure(path String, outcome login.Outcome) String {
     const reason = linux.ErrorText(outcome.Code)
     if outcome.Stage == 1 return "listen unix " + path + ": socket: " + reason

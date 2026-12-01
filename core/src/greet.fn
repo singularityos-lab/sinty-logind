@@ -208,8 +208,8 @@ fn MessageReply(kind String, message String) String {
     out + "}"
 }
 
-// Writes a text as a JSON string the way Go does: the characters HTML
-// gives a meaning to are written as escapes.
+// Writes a text as a JSON string; the characters HTML gives a meaning
+// to are written as escapes.
 fn JSONString(value String) String {
     var out = texts.JSONText(value)
     out = texts.Replace(out, "<", "\\u003c")

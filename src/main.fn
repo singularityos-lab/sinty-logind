@@ -19,7 +19,7 @@ struct options {
     failure String
     // Tells that only the usage was asked for.
     help bool
-    // Holds the usage text, as Go's flag package prints it.
+    // Holds the usage text printed for `-h`.
     usage String
 }
 
@@ -38,7 +38,8 @@ fn optionSet() flags.Set {
     set
 }
 
-// Reads the arguments the way Go's flag package does.
+// Reads the arguments: `-name value`, `-name=value`, `--name`, and a
+// bare `-name` for a switch.
 fn readOptions(args texts.List) options {
     var set = optionSet()
     const outcome = set.Parse(args)
@@ -53,8 +54,8 @@ fn readOptions(args texts.List) options {
     }
 }
 
-// Makes a directory and the ones above it with mode 0755, as Go's
-// `MkdirAll` does. Returns why it could not, or nothing.
+// Makes a directory and the ones above it with mode 0755. Returns why
+// it could not, or nothing.
 fn makeDirectories(path String) String {
     const present = linux.Status(path)
     match present {

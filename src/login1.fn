@@ -785,8 +785,7 @@ methods Service {
     }
 }
 
-// Turns a number of 32 bits into the unsigned one with the same bits, as
-// Go's `uint32(...)` does.
+// Turns a number of 32 bits into the unsigned one with the same bits.
 fn wrapped(value i32) u32 {
     var wide = i64.From(value)
     if wide < 0 {
@@ -817,7 +816,7 @@ struct caller {
     allowed bool
 }
 
-// Shows a terminal through the console, telling a failure as Go does.
+// Shows a terminal through the console, telling why it could not.
 fn switchTerminal(vt i32) String {
     const outcome = login.ActivateVT(vt)
     if outcome.Code == 0 return ""

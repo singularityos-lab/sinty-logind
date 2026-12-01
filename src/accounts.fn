@@ -116,7 +116,7 @@ methods Service {
     // Hands a reply to the accounts service, which waits for polkit.
     fn accountsReply(&self, reply dbus.Message) void {
         if !self.accounts.served return
-        // A reply no held call waits for is dropped, as godbus drops it.
+        // A reply no held call waits for is dropped.
         discard self.accounts.daemon.Returned(&self.bus, reply)
     }
 }

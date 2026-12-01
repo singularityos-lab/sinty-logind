@@ -316,8 +316,7 @@ methods Service {
         out
     }
 
-    // Runs the first of some commands that works, one after the other,
-    // as Go's `exec.Command(...).Run()` tried in turn.
+    // Runs the first of some commands that works, one after the other.
     fn runFirst(&self, commands texts.List) void {
         var index = 0
         while index < commands.Len() {
@@ -373,8 +372,8 @@ methods Service {
     }
 }
 
-// Returns the environment of this process with the system bus named, as
-// the commands a Go program runs inherit it.
+// Returns the environment of this process with the system bus named,
+// for the commands it runs.
 fn inheritedEnvironment() String {
     const raw = sysfiles.Trimmed("/proc/self/environ")
     const entries = texts.Split(raw, 0)

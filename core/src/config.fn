@@ -135,8 +135,8 @@ fn readEscape(inner String, at u64) escaped {
     escaped { value = written next = from + digits valid = kept }
 }
 
-// Reads what stands between double quotes the way Go reads a string
-// literal. A byte above 127 written as an escape cannot be kept, so
+// Reads what stands between double quotes as a string literal with
+// escapes. A byte above 127 written as an escape cannot be kept, so
 // such a text counts as not well formed.
 fn unquoteDouble(inner String) unquoted {
     var out = ""
@@ -230,8 +230,8 @@ fn ParseConfig(content String) Config {
     out
 }
 
-// Reads a terminal number as Go's `Atoi` does, keeping the one before
-// when it is not a number.
+// Reads a terminal number, digits with one sign before them, keeping
+// the one before when it is not a number.
 fn vtNumber(value String, before i32) i32 {
     var digits = text.Copy(value)
     if text.StartsWith(digits, "+") {

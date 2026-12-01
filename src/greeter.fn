@@ -162,31 +162,7 @@ fn framed(message String) own bytes.Bytes {
     done
 }
 
-// Writes all of some bytes, or reports that the peer is gone.
-fn writeAll(descriptor i32, data bytes.Bytes) bool {
-    const copied = data.Copy() else {
-        return false
-    }
-    var rest = copied
-    while true {
-        const size = rest.Len() else {
-            return false
-        }
-        if size == 0 return true
-        const written = linux.WriteSome(descriptor, rest) else {
-            return false
-        }
-        if written == 0 return false
-        const after = rest.Slice(written, size) else {
-            return false
-        }
-        rest = after
-    }
-    false
-}
-
-// Finds an executable in the directories of `PATH`, as Go's `LookPath`
-// does, or returns nothing.
+// Finds an executable in the directories of `PATH`, or returns nothing.
 fn lookPath(name String) String {
     var directories = ""
     const read = env.Get("PATH")
@@ -739,11 +715,13 @@ methods Service {
     // Writes an answer to a greeter, closing the connection when it
     // cannot. Reports whether the connection is still there.
     fn answer(&self, descriptor i32, reply String) bool {
-        if !writeAll(descriptor, framed(reply)) {
-            self.closeConnection(descriptor)
-            return false
+        match linux.WriteAll(descriptor, framed(reply)) {
+            Ok: true
+            Err(error): {
+                self.closeConnection(descriptor)
+                false
+            }
         }
-        true
     }
 
     // Handles one request. Returns the answer, or nothing when it waits
