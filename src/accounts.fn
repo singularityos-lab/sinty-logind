@@ -2,41 +2,121 @@ package sinty.logind
 
 import busservice
 import dbus
-import std.text
+import sinty.accounts
 import texts
 
-// The accounts service the daemon serves on the same connection.
+// The accounts service the daemon serves on the same connection, so that
+// one process answers for the people and their sessions.
 struct accountsHost {
     served bool
-    interfaces String
+    following bool
+    watched i32
+    daemon own accounts.Service
 }
 
 fn noAccounts() own accountsHost {
-    own accountsHost { served = false interfaces = "" }
+    own accountsHost {
+        served = false
+        following = false
+        watched = -1
+        daemon = accounts.NewService("/", "")
+    }
+}
+
+fn accountsToken() u64 {
+    21
+}
+
+// Returns the sooner of two waits in milliseconds, where -1 is no limit.
+fn sooner(first i64, second i64) i64 {
+    if first < 0 return second
+    if second < 0 return first
+    if first < second return first
+    second
 }
 
 methods accountsHost {
     // Reports whether an object of the accounts service lives at a path.
     fn Exports(self, path String) bool {
-        false
+        self.served && self.daemon.Exports(path)
     }
 
     // Lists the paths of the objects of the accounts service.
     fn Paths(self) texts.List {
-        texts.NewList()
+        if !self.served return texts.NewList()
+        self.daemon.Paths()
     }
 
     // Answers a call to an object of the accounts service.
     fn Call(&self, &bus busservice.Bus, call dbus.Message) void {
-        bus.Answer(call, busservice.UnknownMethod(call))
+        self.daemon.Handle(&bus, call)
+    }
+
+    // Returns how long the loop may wait for the account files.
+    fn Deadline(self) i64 {
+        if !self.following return -1
+        self.daemon.Deadline()
     }
 }
 
 methods Service {
     // Serves the accounts service with the interface files of a
-    // directory.
+    // directory. When another process owns its name, the objects stay
+    // on this connection and the account files are not followed, as the
+    // reference does.
     fn serveAccounts(&self, interfaces String) void {
+        self.accounts.daemon = accounts.NewService("/", interfaces)
         self.accounts.served = true
-        self.accounts.interfaces = text.Copy(interfaces)
+        self.accounts.daemon.Start(&self.bus)
+        const asked = self.bus.RequestName(accounts.BusName(), dbus.DoNotQueue())
+        const primary = match asked {
+            Ok(reply): match reply {
+                PrimaryOwner: true
+                _: false
+            }
+            Err(error): false
+        }
+        if !primary {
+            note("accounts: " + accounts.BusName() +
+                " is owned by another process")
+            return
+        }
+        self.accounts.following = true
+        self.accounts.daemon.Follow(&self.bus)
+        note("serving org.freedesktop.Accounts")
+    }
+
+    // Keeps the loop watching the descriptor the account files are
+    // followed through, which changes as they come and go.
+    fn rewatchAccounts(&self) void {
+        if !self.accounts.following return
+        const descriptor = self.accounts.daemon.Descriptor()
+        if self.accounts.watched == descriptor return
+        if self.accounts.watched >= 0 {
+            self.bus.Forget(self.accounts.watched)
+        }
+        self.accounts.watched = -1
+        if descriptor < 0 return
+        if self.bus.Watch(descriptor, accountsToken()) {
+            self.accounts.watched = descriptor
+        }
+    }
+
+    // Takes a change of the account files.
+    fn accountsReadable(&self) void {
+        self.accounts.daemon.Readable(&self.bus)
+    }
+
+    // Retries what the account files waited for.
+    fn accountsDue(&self) void {
+        if !self.accounts.following return
+        self.accounts.daemon.Due(&self.bus)
+    }
+
+    // Hands a reply to the accounts service, which waits for polkit.
+    fn accountsReply(&self, reply dbus.Message) void {
+        if !self.accounts.served return
+        // A reply no held call waits for is dropped, as godbus drops it.
+        discard self.accounts.daemon.Returned(&self.bus, reply)
     }
 }

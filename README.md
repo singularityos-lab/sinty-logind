@@ -48,12 +48,25 @@ compositor, the greeter and the desktop all ask the same process.
 Callers are authorized by uid: power actions are open to root, human users
 and the greeter; session methods to the session's own user and root.
 
+## Usage
+
+    sinty-logind                          serve login1, the seat, the accounts and the greeter
+    sinty-logind -no-greeter              serve without running the greeter
+    sinty-logind -accounts=false          leave org.freedesktop.Accounts to another daemon
+    sinty-logind -config FILE             read the greetd configuration from FILE
+
 ## Build
 
     make build            # ./sinty-logind
-    make test
-    go build ./...        # plain build
+    make test             # compares every module with its reference
+    make check            # formatting and lint
 
-Requires Go >= 1.25, Linux and Linux-PAM (the PAM binding uses cgo). The
-non-stdlib dependencies are `github.com/godbus/dbus/v5` and
-`golang.org/x/sys/unix`.
+Written in [Foundation](https://lang.foundation). Requires the Foundation SDK
+1.0.0, Foundation Build, Python 3 for the test fixtures, Linux and Linux-PAM:
+PAM, the virtual terminals and the device handles are reached through a small
+C file in `core/native`. The packages it uses come from the Foundation registry.
+
+`core/testdata` holds the scripts that write the trees the tests run on and
+the references they are compared with, taken from the Go implementation this
+one replaces. The PAM tests run only when `LOGIN_PAM` names the stack the
+`greetd` service has on the machine: `permit`, `deny` or `ask`.

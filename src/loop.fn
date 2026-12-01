@@ -11,7 +11,9 @@ methods Service {
     // Serves until the bus goes away.
     fn serve(&self) void {
         while true {
-            const wake = self.bus.Idle(self.wait())
+            self.rewatchAccounts()
+            const wait = sooner(self.wait(), self.accounts.Deadline())
+            const wake = self.bus.Idle(wait)
             if wake.Ended {
                 note("the system bus closed the connection")
                 return
@@ -29,6 +31,7 @@ methods Service {
             if wake.Token != 0 {
                 self.woken(wake.Token)
             }
+            self.accountsDue()
             self.runJobs()
         }
     }
@@ -36,6 +39,10 @@ methods Service {
     fn message(&self, message dbus.Message) void {
         if message.IsCall() {
             self.route(message)
+            return
+        }
+        if message.IsReturn() || message.IsFailure() {
+            self.accountsReply(message)
             return
         }
         if !message.IsSignal() return
@@ -78,6 +85,10 @@ methods Service {
         }
         if token == 20 {
             self.greeterAccept()
+            return
+        }
+        if token == accountsToken() {
+            self.accountsReadable()
             return
         }
         const kind = token / 65536

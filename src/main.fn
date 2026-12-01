@@ -1,5 +1,6 @@
 package sinty.logind
 
+import flags
 import linux
 import sealedlog
 import sinty.login
@@ -18,135 +19,37 @@ struct options {
     failure String
     // Tells that only the usage was asked for.
     help bool
+    // Holds the usage text, as Go's flag package prints it.
+    usage String
 }
 
-// Returns the name the program was started by, as Go prints it.
-fn programName() String {
-    const line = sysfiles.Trimmed("/proc/self/cmdline")
-    const first = texts.Split(line, 0)
-    if first.Len() == 0 || first.At(0) == "" return "sinty-logind"
-    text.Copy(first.At(0))
+fn optionSet() flags.Set {
+    var program = sysfiles.ProgramName()
+    if program == "" {
+        program = "sinty-logind"
+    }
+    var set = flags.NewSet(program)
+    set.String("config", login.DefaultConfigPath(), "greetd configuration file")
+    set.Bool("no-greeter", false,
+        "serve login1 only, without running the greeter")
+    set.Bool("accounts", true, "serve org.freedesktop.Accounts")
+    set.String("account-interfaces", "/usr/share/accountsservice/interfaces",
+        "directory of Accounts extension interface descriptions")
+    set
 }
 
-fn usage() String {
-    "Usage of " + programName() + ":\n" +
-        "  -account-interfaces string\n" +
-        "    \tdirectory of Accounts extension interface descriptions" +
-        " (default \"/usr/share/accountsservice/interfaces\")\n" +
-        "  -accounts\n" +
-        "    \tserve org.freedesktop.Accounts (default true)\n" +
-        "  -config string\n" +
-        "    \tgreetd configuration file (default \"/etc/greetd/config.toml\")\n" +
-        "  -no-greeter\n" +
-        "    \tserve login1 only, without running the greeter\n"
-}
-
-// Reads a flag value the way Go reads a boolean.
-fn boolean(value String) Option<bool> {
-    const yes = texts.Fields("1 t T true TRUE True")
-    const no = texts.Fields("0 f F false FALSE False")
-    if yes.Contains(value) return .Some(true)
-    if no.Contains(value) return .Some(false)
-    .None
-}
-
-// Reads the arguments the way Go's flag package does: `-name value` or
-// `-name=value` with one dash or two, a boolean without a value, and
-// the first argument that is not a flag ending them.
+// Reads the arguments the way Go's flag package does.
 fn readOptions(args texts.List) options {
-    var out = options {
-        config = login.DefaultConfigPath()
-        noGreeter = false
-        accounts = true
-        interfaces = "/usr/share/accountsservice/interfaces"
-        failure = ""
-        help = false
-    }
-    var index = 0
-    while index < args.Len() {
-        var name = args.At(index)
-        if text.ByteLen(name) < 2 || !text.StartsWith(name, "-") return out
-        index += 1
-        if name == "--" return out
-        name = withoutDashes(name)
-        if name == "" || text.StartsWith(name, "-") || text.StartsWith(name, "=") {
-            out.failure = "bad flag syntax: " + args.At(index - 1)
-            return out
-        }
-        const halves = texts.Cut(name, "=")
-        var value = ""
-        if halves.Found {
-            name = text.Copy(halves.Before)
-            value = text.Copy(halves.After)
-        }
-        if name == "help" || name == "h" {
-            out.help = true
-            return out
-        }
-        const flags = name == "no-greeter" || name == "accounts"
-        const words = name == "config" || name == "account-interfaces"
-        if !flags && !words {
-            out.failure = "flag provided but not defined: -" + name
-            return out
-        }
-        if flags {
-            setFlag(&out, name, halves.Found, value)
-            if out.failure != "" return out
-            continue
-        }
-        if !halves.Found {
-            if index >= args.Len() {
-                out.failure = "flag needs an argument: -" + name
-                return out
-            }
-            value = args.At(index)
-            index += 1
-        }
-        setWord(&out, name, value)
-    }
-    out
-}
-
-// Drops the one or two dashes a flag starts with.
-fn withoutDashes(arg String) String {
-    var name = texts.Slice(arg, 1, text.ByteLen(arg))
-    if text.StartsWith(name, "-") {
-        name = texts.Slice(name, 1, text.ByteLen(name))
-    }
-    name
-}
-
-// Sets a flag that takes a value.
-fn setWord(&out options, name String, value String) void {
-    if name == "config" {
-        out.config = text.Copy(value)
-    }
-    if name == "account-interfaces" {
-        out.interfaces = text.Copy(value)
-    }
-}
-
-// Sets a flag that takes no value unless one follows `=`.
-fn setFlag(&out options, name String, given bool, value String) void {
-    var set = true
-    if given {
-        const read = boolean(value)
-        match read {
-            None: {
-                out.failure = "invalid boolean value \"" + value + "\" for -" + name +
-                    ": parse error"
-                return
-            }
-            Some(flag): {
-                set = flag
-            }
-        }
-    }
-    if name == "no-greeter" {
-        out.noGreeter = set
-    }
-    if name == "accounts" {
-        out.accounts = set
+    var set = optionSet()
+    const outcome = set.Parse(args)
+    options {
+        config = set.Text("config")
+        noGreeter = set.On("no-greeter")
+        accounts = set.On("accounts")
+        interfaces = set.Text("account-interfaces")
+        failure = text.Copy(outcome.Failure)
+        help = outcome.Help
+        usage = set.Usage()
     }
 }
 
@@ -195,11 +98,11 @@ fn main(arguments [String]) i32 {
     }
     const asked = readOptions(args)
     if asked.help {
-        complain(usage())
+        complain(asked.usage)
         return 0
     }
     if asked.failure != "" {
-        complain(asked.failure + "\n" + usage())
+        complain(asked.failure + "\n" + asked.usage)
         return 2
     }
     login.IgnoreBrokenPipes()
