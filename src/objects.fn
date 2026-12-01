@@ -3,7 +3,6 @@ package sinty.logind
 import busservice
 import dbus
 import sinty.login
-import std.bytes
 import std.text
 import texts
 
@@ -147,13 +146,6 @@ fn offer(&table busservice.Exports, path String, interfaces String) void {
 
 // The error a call to a property gets: a bare name, as the reference
 // daemon sends it.
-fn propertyError(call dbus.Message, kind String) own dbus.Message {
-    var failure = dbus.NewFailure(call, "org.freedesktop.DBus.Properties.Error." + kind, "")
-    failure.Signature = ""
-    failure.Body = bytes.FromText("")
-    failure
-}
-
 fn realtimeValues() busservice.Values {
     var values = busservice.NoValues()
     values.Signed("MaxRealtimePriority", 20)
@@ -284,8 +276,6 @@ methods Service {
 
     // Answers Get, GetAll and Set, none of whose properties may be set.
     fn propertyCall(&self, call dbus.Message, kind String) own dbus.Message {
-        const request = busservice.ReadPropertyRequest(call)
-        if !request.Valid return busservice.InvalidArguments(call)
         var served = ""
         var values = busservice.NoValues()
         if kind == "manager" {
@@ -304,14 +294,6 @@ methods Service {
             served = realtimeName()
             values = realtimeValues()
         }
-        if request.Interface != served return propertyError(call, "InterfaceNotFound")
-        if call.Member == "GetAll" return busservice.ValuesReply(call, values)
-        if !values.Has(request.Name) return propertyError(call, "PropertyNotFound")
-        if call.Member == "Set" return propertyError(call, "ReadOnly")
-        const found = busservice.ValueReply(call, values, request.Name)
-        match found {
-            Some(reply): reply
-            None: propertyError(call, "PropertyNotFound")
-        }
+        busservice.ReadOnlyProperties(call, served, values)
     }
 }
