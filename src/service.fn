@@ -131,14 +131,8 @@ fn connect($config login.Config, $sealed sealedlog.Writer, childSignals i32) own
 
 // Connects once and takes the login1 name, replacing its owner.
 fn tryConnect() Result<own busservice.Bus, String> {
-    const socket = busservice.SystemSocket()
-    const probe = linux.ConnectLocal(socket, 0) else error {
-        const reason = linux.ErrorText(linux.ErrorNumber(error))
-        return .Err("dial unix " + socket + ": connect: " + reason)
-    }
-    linux.CloseDescriptor(probe)
-    const opened = busservice.Connect(socket) else error {
-        return .Err(busservice.Describe(error))
+    const opened = busservice.Dial(busservice.SystemSocket()) else reason {
+        return .Err(reason)
     }
     var bus = opened
     const owned = bus.RequestName(busName(), 2 + dbus.DoNotQueue())
