@@ -57,7 +57,7 @@ and the greeter; session methods to the session's own user and root.
 
 ## Build
 
-    make build            # ./sinty-logind
+    make build            # build/sinty-logind
     make test             # compares every module with its reference
     make check            # formatting and lint
 
