@@ -1,79 +1,95 @@
 package sinty.login
 
-extern c fn vtCurrentNative() i32 as login_vt_current
-extern c fn vtOpenNative(vt i32) i32 as login_vt_open
-extern c fn vtCloseNative(vt i32) void as login_vt_close
-extern c fn vtSwitchNative(through i32, vt i32) i32 as login_vt_switch
-extern c fn vtAckNative(vt i32, release i32) void as login_vt_ack
-extern c fn vtGraphicsNative(vt i32) i32 as login_vt_graphics
-extern c fn vtTextNative(descriptor i32) void as login_vt_text
-extern c fn deviceOpenNative(path String, follow i32, &descriptor i32) i32 as login_device_open
-extern c fn deviceNumbersNative(path String, &major u32, &minor u32) void as login_device_numbers
-extern c fn drmMasterNative(descriptor i32, set i32) i32 as login_drm_master
-extern c fn revokeNative(descriptor i32, kind i32) void as login_revoke
-extern c fn duplicateNative(descriptor i32) i32 as login_duplicate
-extern c fn inputOpenNative(path String, &descriptor i32) String as login_input_open
-extern c fn keyPressNative(descriptor i32, &code u32) i32 as login_key_press
-extern c fn setRealtimeNative(thread i32, priority i32) i32 as login_set_realtime
-extern c fn setNiceNative(thread i32, nice i32) i32 as login_set_nice
-extern c fn vtActivateNative(vt i32, &stage i32) i32 as login_vt_activate
-extern c fn writeAttributeNative(path String, value String, &stage i32) i32 as login_write_attribute
-extern c fn attributeOpenNative(path String) i32 as login_attribute_open
-extern c fn attributeRereadNative(descriptor i32) void as login_attribute_reread
-extern c fn ignorePipeNative() void as login_ignore_pipe
-extern c fn makeDirectoryNative(path String, mode u32) i32 as login_make_directory
-extern c fn chownNative(path String, user i64, group i64) i32 as login_chown
-extern c fn listenNative(
-    path String,
-    mode u32,
-    group i64,
-    &descriptor i32,
-    &stage i32
-) i32 as login_listen
+import linux
+import std.bytes
+
+fn errnoOf(error linux.Error) i32 {
+    linux.ErrorNumber(error)
+}
+
+fn errnoFrom(done Result<void, linux.Error>) i32 {
+    match done {
+        Ok: 0
+        Err(error): errnoOf(error)
+    }
+}
+
+// Opens a terminal and, unless it is the console, has its switches
+// announced by SIGUSR1 and SIGUSR2.
+fn takeTerminal(vt i32) Result<i32, linux.Error> {
+    const descriptor = linux.OpenTerminal(vt) else error { return .Err(error) }
+    if vt != 0 {
+        discard linux.ControlTerminalSwitches(descriptor, 10, 12)
+    }
+    .Ok(descriptor)
+}
 
 // Returns the terminal the screen shows, or -1 when the machine has
 // none.
 fn CurrentVT() i32 {
-    vtCurrentNative()
+    const console = linux.OpenTerminal(0) else { return -1 }
+    const active = linux.ActiveTerminal(console)
+    linux.CloseDescriptor(console)
+    const number = active else { return -1 }
+    number
 }
 
 // Takes a terminal for a display: its switches are announced by the
 // signals SIGUSR1 and SIGUSR2, its keyboard is silenced and it stops
 // drawing text. Returns 0, or the error number of the kernel.
 fn OpenVT(vt i32) i32 {
-    vtOpenNative(vt)
+    const descriptor = takeTerminal(vt) else error { return errnoOf(error) }
+    discard linux.SetKeyboardMode(descriptor, .Silent)
+    discard linux.SetTerminalGraphics(descriptor, true)
+    linux.CloseDescriptor(descriptor)
+    0
 }
 
 // Gives a terminal back to text.
 fn CloseVT(vt i32) void {
-    vtCloseNative(vt)
+    const descriptor = takeTerminal(vt) else { return }
+    discard linux.SetKeyboardMode(descriptor, .Text)
+    discard linux.SetTerminalGraphics(descriptor, false)
+    linux.CloseDescriptor(descriptor)
 }
 
 // Asks the kernel to show another terminal, through the given one; 0
 // stands for the console. Returns 0, or the error number of the kernel.
 fn SwitchVT(through i32, vt i32) i32 {
-    vtSwitchNative(through, vt)
+    const descriptor = takeTerminal(through) else error { return errnoOf(error) }
+    const code = errnoFrom(linux.ActivateTerminal(descriptor, vt))
+    linux.CloseDescriptor(descriptor)
+    code
 }
 
 // Tells the kernel a switch may go on: away from the terminal when
 // `release` is set, onto it otherwise.
 fn AcknowledgeVT(vt i32, release bool) void {
-    var flag = 0
-    if release {
-        flag = 1
-    }
-    vtAckNative(vt, flag)
+    const descriptor = linux.OpenTerminal(vt) else { return }
+    discard linux.ReleaseTerminal(descriptor, release)
+    linux.CloseDescriptor(descriptor)
 }
 
 // Stops a terminal drawing text and returns the descriptor that keeps
 // it so, or -1.
 fn GraphicsVT(vt i32) i32 {
-    vtGraphicsNative(vt)
+    const descriptor = linux.OpenTerminal(vt) else { return -1 }
+    const graphics = linux.SetTerminalGraphics(descriptor, true)
+    match graphics {
+        Ok: descriptor
+        Err(error): {
+            discard error
+            linux.CloseDescriptor(descriptor)
+            - 1
+        }
+    }
 }
 
 // Lets a terminal held by `GraphicsVT` draw text again.
 fn TextVT(descriptor i32) void {
-    vtTextNative(descriptor)
+    if descriptor < 0 return
+    discard linux.SetTerminalGraphics(descriptor, false)
+    linux.CloseDescriptor(descriptor)
 }
 
 // A device opened for a seat: its descriptor, or the error number of the
@@ -86,13 +102,12 @@ struct Opened {
 // Opens a device of a seat to read and write without waiting. With
 // `follow` unset a symbolic link is refused.
 fn OpenDevice(path String, follow bool) Opened {
-    var descriptor i32 = -1
-    var flag = 0
-    if follow {
-        flag = 1
+    const flags i32 = if follow { 2306 } else { 133378 }
+    const opened = linux.OpenFile(path, flags, 0)
+    match opened {
+        Ok(descriptor): Opened { Descriptor = descriptor Code = 0 }
+        Err(error): Opened { Descriptor = -1 Code = errnoOf(error) }
     }
-    const code = deviceOpenNative(path, flag, &descriptor)
-    Opened { Descriptor = descriptor Code = code }
 }
 
 // The numbers of a character device; `Major` is 0 for anything else.
@@ -103,35 +118,33 @@ struct DeviceNumbers {
 
 // Returns the numbers of the device at a path.
 fn NumbersOf(path String) DeviceNumbers {
-    var major u32 = 0
-    var minor u32 = 0
-    deviceNumbersNative(path, &major, &minor)
-    DeviceNumbers { Major = major Minor = minor }
+    const found = linux.CharacterDevice(path)
+    match found {
+        Ok(numbers): DeviceNumbers { Major = numbers.Major Minor = numbers.Minor }
+        Err(error): {
+            discard error
+            DeviceNumbers { Major = 0 Minor = 0 }
+        }
+    }
 }
 
 // Makes a DRM descriptor the master of its device, or stops it being.
 // Returns 0, or the error number of the kernel.
 fn SetMaster(descriptor i32, master bool) i32 {
-    var flag = 0
-    if master {
-        flag = 1
-    }
-    drmMasterNative(descriptor, flag)
+    errnoFrom(linux.SetGraphicsMaster(descriptor, master))
 }
 
 // Cuts an input descriptor off its device, so whoever holds a copy
 // reads nothing more; `hidraw` tells the kind of device.
 fn Revoke(descriptor i32, hidraw bool) void {
-    var kind = 0
-    if hidraw {
-        kind = 1
-    }
-    revokeNative(descriptor, kind)
+    const kind linux.InputKind = if hidraw {.RawHID } else {.Event }
+    discard linux.RevokeInput(descriptor, kind)
 }
 
 // Returns a second descriptor for the same open file, or -1.
 fn Duplicate(descriptor i32) i32 {
-    duplicateNative(descriptor)
+    const copy = linux.Duplicate(descriptor) else { return -1 }
+    copy
 }
 
 // An input device opened to watch its keys.
@@ -144,9 +157,23 @@ struct Input {
 
 // Opens an input device such as `/dev/input/event2`.
 fn OpenInput(path String) Input {
-    var descriptor i32 = -1
-    const name = inputOpenNative(path, &descriptor)
-    Input { Descriptor = descriptor Name = name }
+    const opened = linux.OpenFile(path, 2048, 0)
+    match opened {
+        Ok(descriptor): {
+            const label = linux.InputName(descriptor)
+            match label {
+                Ok(name): Input { Descriptor = descriptor Name = name }
+                Err(error): {
+                    discard error
+                    Input { Descriptor = descriptor Name = "" }
+                }
+            }
+        }
+        Err(error): {
+            discard error
+            Input { Descriptor = -1 Name = "" }
+        }
+    }
 }
 
 // A key that went down.
@@ -160,22 +187,24 @@ struct KeyPress {
 
 // Reads the next key press of an input device, without waiting.
 fn NextKeyPress(descriptor i32) KeyPress {
-    var code u32 = 0
-    const got = keyPressNative(descriptor, &code)
-    KeyPress { Code = code Found = got > 0 Gone = got < 0 }
+    match linux.NextKeyPress(descriptor) {
+        Pressed(code): KeyPress { Code = code Found = true Gone = false }
+        Idle: KeyPress { Code = 0 Found = false Gone = false }
+        Gone: KeyPress { Code = 0 Found = false Gone = true }
+    }
 }
 
 // Gives a thread the round-robin realtime policy at a priority; its
 // children do not inherit it. Returns 0, or the error number of the
 // kernel.
 fn SetRealtime(thread i32, priority i32) i32 {
-    setRealtimeNative(thread, priority)
+    errnoFrom(linux.SetRealtime(thread, priority))
 }
 
 // Gives a thread a nice level under the ordinary policy. Returns 0, or
 // the error number of the kernel.
 fn SetNice(thread i32, nice i32) i32 {
-    setNiceNative(thread, nice)
+    errnoFrom(linux.SetNice(thread, nice))
 }
 
 // What a step that can fail in more than one place came to: the error
@@ -192,55 +221,83 @@ struct Outcome {
 // Shows another terminal through the console. A failure to open the
 // console is stage 1, a refused switch stage 2.
 fn ActivateVT(vt i32) Outcome {
-    var stage i32 = 0
-    const code = vtActivateNative(vt, &stage)
-    Outcome { Code = code Stage = stage Descriptor = -1 }
+    const console = linux.OpenTerminal(0)
+    match console {
+        Ok(descriptor): {
+            const code = errnoFrom(linux.ActivateTerminal(descriptor, vt))
+            linux.CloseDescriptor(descriptor)
+            Outcome { Code = code Stage = 2 Descriptor = -1 }
+        }
+        Err(error): Outcome { Code = errnoOf(error) Stage = 1 Descriptor = -1 }
+    }
 }
 
 // Writes a value to a file from its start, making it when it is missing.
 // A failure to open the file is stage 1, a refused write stage 2.
 fn WriteAttribute(path String, value String) Outcome {
-    var stage i32 = 0
-    const code = writeAttributeNative(path, value, &stage)
-    Outcome { Code = code Stage = stage Descriptor = -1 }
+    const opened = linux.OpenFile(path, 577, 0)
+    match opened {
+        Ok(descriptor): {
+            const code = errnoFrom(linux.WriteAll(descriptor, bytes.FromText(value)))
+            linux.CloseDescriptor(descriptor)
+            Outcome { Code = code Stage = 2 Descriptor = -1 }
+        }
+        Err(error): Outcome { Code = errnoOf(error) Stage = 1 Descriptor = -1 }
+    }
 }
 
 // Hands a file to a user and a group. Returns 0, or the error number of
 // the kernel.
 fn ChangeOwner(path String, user u32, group u32) i32 {
-    chownNative(path, i64.From(user), i64.From(group))
+    errnoFrom(linux.ChangeOwner(path, i64.From(user), i64.From(group)))
 }
 
 // Listens on a local socket at a path that is made anew, with a mode
 // and, unless `group` is negative, owned by root and that group. The
 // stages are 1 socket, 2 bind, 3 listen, 4 chmod and 5 chown.
 fn ListenAt(path String, mode u32, group i64) Outcome {
-    var descriptor i32 = -1
-    var stage i32 = 0
-    const code = listenNative(path, mode, group, &descriptor, &stage)
-    Outcome { Code = code Stage = stage Descriptor = descriptor }
+    discard linux.RemovePath(path)
+    const listening = linux.ListenLocal(path)
+    const descriptor = listening else error {
+        return Outcome { Code = errnoOf(error) Stage = 2 Descriptor = -1 }
+    }
+    const moded = errnoFrom(linux.ChangeMode(path, mode))
+    if moded != 0 return abandon(descriptor, path, moded, 4)
+    if group >= 0 {
+        const owned = errnoFrom(linux.ChangeOwner(path, 0, group))
+        if owned != 0 return abandon(descriptor, path, owned, 5)
+    }
+    Outcome { Code = 0 Stage = 0 Descriptor = descriptor }
+}
+
+fn abandon(descriptor i32, path String, code i32, stage i32) Outcome {
+    linux.CloseDescriptor(descriptor)
+    discard linux.RemovePath(path)
+    Outcome { Code = code Stage = stage Descriptor = -1 }
 }
 
 // Opens a sysfs attribute, such as the terminal on screen, to wait on its
 // changes with an urgent watch. Returns the descriptor, or -1.
 fn OpenAttribute(path String) i32 {
-    attributeOpenNative(path)
+    const descriptor = linux.OpenFile(path, 0, 0) else { return -1 }
+    RereadAttribute(descriptor)
+    descriptor
 }
 
 // Takes the change an urgent watch woke for, so the next one wakes it
 // again.
 fn RereadAttribute(descriptor i32) void {
-    attributeRereadNative(descriptor)
+    discard linux.ReadAt(descriptor, 0, 64)
 }
 
 // Has writes to a peer that went away fail instead of ending the
 // process. Programs started later get the default back.
 fn IgnoreBrokenPipes() void {
-    ignorePipeNative()
+    discard linux.IgnoreBrokenPipes()
 }
 
 // Makes a directory with a mode. Returns 0, or the error number of the
 // kernel.
 fn MakeDirectory(path String, mode u32) i32 {
-    makeDirectoryNative(path, mode)
+    errnoFrom(linux.MakeDirectory(path, mode))
 }
