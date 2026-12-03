@@ -1,23 +1,28 @@
 format foundation.lock/v1
 root sinty.logind 1.0.0
 target linux
-package busservice 0.1.17 sha256:6f55ae321c3357eeff57df9296751d6dfc66ccc644700816dac7e6a45fbd6027 registry foundation
-package dbus 0.1.4 sha256:c59768dbce11f6f46ffa0274d26b6bbf73e5770f62c09678ac0f9d2e5eebc447 registry foundation
+package busservice 0.1.18 sha256:a3706b028000340d348800f3f10ed89b9061939977410e3b2c61c7d64e1409b8 registry foundation
+package dbus 0.1.5 sha256:4a293f8a0a83c1b7ca9c9552c761ed0262fdcc1f66b1312820505d4a04635fe2 registry foundation
 package dirwatch 0.1.0 sha256:ebc098460a000a56d9b0a41166c135a0b7cdf6bf5ffb95af4335f751ad8f08ce registry foundation
 package flags 0.1.0 sha256:dc5caa461a424752301eba68285ed3f178807d76bd03533aaef511b236ee6c75 registry foundation
-package linux 0.1.45 sha256:8383083e7491af5eabfc69d6243eb9497f4ae000bc5a5f5b5ecef923b02e3c42 registry foundation
+package gvariant 0.1.0 sha256:6de2c087fd8ac6aabe8d37d7dd351dd8505e810bab2d8396795822b7928d3902 registry foundation
+package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
+package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
 package sealedlog 0.1.1 sha256:b1397601ee8319c563d12f28c26121656b8d7ebe832d15b339855b3289b49e86 registry foundation
 package sinty.accounts 0.1.1 sha256:5397147fcdd6a7cb5351d6404cfffe5fb5b890cf123a5a8ddfd853651707d9bc registry foundation
 package sinty.login 1.0.0 sha256:e2a89c2f413c76d29051647c0213e02087df7056bdcb50a82ae7e6f066a42cdf path ../core
 package sysfiles 0.1.4 sha256:42a8ae093b0347f722a16675e0971a493ee6a2648b5ace4b9e16516883fa171a registry foundation
-package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
+package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
 package xml 0.1.0 sha256:1422e0ddb2ab93cb6401043f2721a8b469820cde75a13f132e8fefa0cfa1e640 registry foundation
 edge busservice dbus
 edge busservice linux
 edge busservice texts
+edge dbus gvariant
 edge dirwatch linux
 edge dirwatch texts
 edge flags texts
+edge gvariant reals
+edge gvariant texts
 edge linux texts
 edge sealedlog linux
 edge sealedlog texts
