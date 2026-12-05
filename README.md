@@ -61,10 +61,10 @@ and the greeter; session methods to the session's own user and root.
     make test             # compares every module with its reference
     make check            # formatting and lint
 
-Written in [Foundation](https://lang.foundation). Requires the Foundation SDK
-1.0.0, Foundation Build, Python 3 for the test fixtures, Linux and Linux-PAM:
-PAM, the virtual terminals and the device handles are reached through a small
-C file in `core/native`. The packages it uses come from the Foundation registry.
+Written in [Foundation](https://lang.foundation), with no C of its own.
+Requires the Foundation SDK 1.1.0, Foundation Build, Python 3 for the test
+fixtures, Linux and Linux-PAM. The packages it uses come from the Foundation
+registry.
 
 `core/testdata` holds the scripts that write the trees the tests run on and
 the references they are compared with, taken from the Go implementation this
