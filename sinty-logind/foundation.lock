@@ -1,17 +1,18 @@
 format foundation.lock/v1
 root sinty.logind 1.0.0
 target linux
-package busservice 0.1.18 sha256:a3706b028000340d348800f3f10ed89b9061939977410e3b2c61c7d64e1409b8 registry foundation
+package busservice 0.1.19 sha256:95ff08469ba3596fe3ae7de2028a9bf568a776737fa28aa00287cc03613b6905 registry foundation
 package dbus 0.1.5 sha256:4a293f8a0a83c1b7ca9c9552c761ed0262fdcc1f66b1312820505d4a04635fe2 registry foundation
-package dirwatch 0.1.0 sha256:ebc098460a000a56d9b0a41166c135a0b7cdf6bf5ffb95af4335f751ad8f08ce registry foundation
+package dirwatch 0.1.1 sha256:328f2788933a3fd132e2ba1f668ab70f4ef3bf394652afbbde0ec46b57148b87 registry foundation
 package flags 0.1.0 sha256:dc5caa461a424752301eba68285ed3f178807d76bd03533aaef511b236ee6c75 registry foundation
 package gvariant 0.1.0 sha256:6de2c087fd8ac6aabe8d37d7dd351dd8505e810bab2d8396795822b7928d3902 registry foundation
-package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
+package linux 0.2.3 sha256:ae323bd81ab1fd85622be648391e1d5c337015aefcea26d5fc11347dc3585752 registry foundation
+package pam 0.2.0 sha256:348ab6370f10f512c059b826bddee737fab75a60b4e3ef49e8766439bde7387b registry foundation
 package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
-package sealedlog 0.1.1 sha256:b1397601ee8319c563d12f28c26121656b8d7ebe832d15b339855b3289b49e86 registry foundation
-package sinty.accounts 0.1.1 sha256:5397147fcdd6a7cb5351d6404cfffe5fb5b890cf123a5a8ddfd853651707d9bc registry foundation
-package sinty.login 1.0.0 sha256:e2a89c2f413c76d29051647c0213e02087df7056bdcb50a82ae7e6f066a42cdf path ../core
-package sysfiles 0.1.4 sha256:42a8ae093b0347f722a16675e0971a493ee6a2648b5ace4b9e16516883fa171a registry foundation
+package sealedlog 0.1.2 sha256:cd06b48d207dd0f806b51f6139bc797d0498ec89289fc5c3c1116905091e4e99 registry foundation
+package sinty.accounts 0.1.2 sha256:ab66444c9b3ed4c81c7c8a3b3e69b7800d0fe632fcef8e24ef5222048b3ec6f5 registry foundation
+package sinty.login 1.0.0 sha256:e2fa9fa42eebae584528c840cc7a0aaabe7bdb80515e7c5772f56f47b1f97015 path ../core
+package sysfiles 0.1.5 sha256:be21c7606b41621a88bd5ba5298d55ed69b616302b321cd05861dfc69a7d67a3 registry foundation
 package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
 package xml 0.1.0 sha256:1422e0ddb2ab93cb6401043f2721a8b469820cde75a13f132e8fefa0cfa1e640 registry foundation
 edge busservice dbus
@@ -24,6 +25,7 @@ edge flags texts
 edge gvariant reals
 edge gvariant texts
 edge linux texts
+edge pam texts
 edge sealedlog linux
 edge sealedlog texts
 edge sinty.accounts busservice
@@ -34,6 +36,7 @@ edge sinty.accounts sysfiles
 edge sinty.accounts texts
 edge sinty.accounts xml
 edge sinty.login linux
+edge sinty.login pam
 edge sinty.login sysfiles
 edge sinty.login texts
 edge sinty.logind busservice
