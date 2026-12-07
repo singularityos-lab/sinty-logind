@@ -1,0 +1,400 @@
+package sinty.login
+
+import linux
+import std.bytes
+import std.format
+import std.text
+import sysfiles
+import texts
+
+struct SessionLog {
+    Path String
+
+    fn Line(self, message String) void {
+        const opened = linux.OpenToAppend(self.Path) else {
+            return
+        }
+        const uptime = texts.Fields(sysfiles.FirstLine("/proc/uptime"))
+        var stamp = "-"
+        if uptime.Len() > 0 {
+            stamp = text.Copy(uptime.At(0))
+        }
+        discard linux.WriteAll(opened, bytes.FromText("[" + stamp + "] " + message + "\n"))
+        linux.CloseDescriptor(opened)
+    }
+}
+
+fn NewSessionLog(directory String) SessionLog {
+    SessionLog { Path = directory + "/session-common.log" }
+}
+
+fn ProcessEnvironment() sysfiles.Settings {
+    var settings = sysfiles.NoSettings()
+    const entries = texts.Split(linux.Environment(), 0)
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        const parts = texts.Cut(entry, "=")
+        if !parts.Found continue
+        settings.Set(parts.Before, parts.After)
+    }
+    settings
+}
+
+fn EnvironmentBlock(settings sysfiles.Settings) String {
+    var block = ""
+    var index = 0
+    while index < settings.Len() {
+        const name = settings.NameAt(index)
+        index += 1
+        block = block + name + "=" + settings.Get(name) + "\0"
+    }
+    block
+}
+
+fn ApplyLocale(&settings sysfiles.Settings, log SessionLog) void {
+    const console = sysfiles.ReadSettings("/var/lib/singularity/vconsole.conf")
+    const locale = sysfiles.ReadSettings("/var/lib/singularity/locale.conf")
+    if console.Get("XKBLAYOUT") != "" {
+        settings.Set("XKB_DEFAULT_LAYOUT", console.Get("XKBLAYOUT"))
+    }
+    if console.Get("XKBVARIANT") != "" {
+        settings.Set("XKB_DEFAULT_VARIANT", console.Get("XKBVARIANT"))
+    }
+    if locale.Get("LANG") != "" {
+        settings.Set("LANG", locale.Get("LANG"))
+    }
+    if settings.Get("LANG") == "" {
+        settings.Set("LANG", "C.UTF-8")
+    }
+    log.Line(
+        "locale LANG=" + settings.Get("LANG") + " XKB_DEFAULT_LAYOUT=" +
+        orUnset(settings.Get("XKB_DEFAULT_LAYOUT")) + " XKB_DEFAULT_VARIANT=" +
+        settings.Get("XKB_DEFAULT_VARIANT")
+    )
+}
+
+fn orUnset(value String) String {
+    if value == "" return "unset"
+    text.Copy(value)
+}
+
+fn HardwareGPUDriver(name String) bool {
+    if oneWord(name, "i915 xe amdgpu radeon nouveau panfrost panthor v3d lima etnaviv") return true
+    text.StartsWith(name, "nova") || text.StartsWith(name, "msm")
+}
+
+fn oneWord(value String, words String) bool {
+    const list = texts.Fields(words)
+    var index = 0
+    while index < list.Len() {
+        if list.At(index) == value return true
+        index += 1
+    }
+    false
+}
+
+fn ForceSoftware(&settings sysfiles.Settings) void {
+    settings.Set("GSK_RENDERER", "cairo")
+    settings.Set("WLR_RENDERER", "pixman")
+    settings.Set("WLR_RENDERER_ALLOW_SOFTWARE", "1")
+    settings.Set("LIBGL_ALWAYS_SOFTWARE", "1")
+    settings.Set("GALLIUM_DRIVER", "llvmpipe")
+    settings.Set("WLR_NO_HARDWARE_CURSORS", "1")
+    if sysfiles.ChildrenWith("/dev/dri", "renderD").Len() > 0 {
+        settings.Set("MESA_LOADER_DRIVER_OVERRIDE", "kms_swrast")
+        settings.Set("WLR_DRM_NO_ATOMIC", "1")
+    }
+}
+
+fn DriverOf(uevent String) String {
+    const lines = texts.Split(readText(uevent), 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if text.StartsWith(line, "DRIVER=") return texts.Slice(line, 7, text.ByteLen(line))
+    }
+    ""
+}
+
+fn readText(path String) String {
+    ReadWhole(path)
+}
+
+fn ReadWhole(path String) String {
+    const opened = linux.OpenToRead(path) else {
+        return ""
+    }
+    var whole = ""
+    var reading = true
+    while reading {
+        const data = linux.ReadSome(opened, 65536) else {
+            reading = false
+            continue
+        }
+        const size = data.Len() else {
+            reading = false
+            continue
+        }
+        if size == 0 {
+            reading = false
+            continue
+        }
+        const part = data.Text() else {
+            reading = false
+            continue
+        }
+        whole = whole + part
+    }
+    linux.CloseDescriptor(opened)
+    whole
+}
+
+fn DrmCards() texts.List {
+    var cards = texts.NewList()
+    const names = sysfiles.ChildrenWith("/sys/class/drm", "card")
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if text.Contains(name, "-") continue
+        if text.ByteLen(name) < 5 continue
+        cards.Append(text.Copy(name))
+    }
+    cards
+}
+
+fn SoftRenderBackstop(&settings sysfiles.Settings, log SessionLog) void {
+    if sysfiles.Exists("/usr/bin/udevadm") {
+        var settle = linux.NewTool("/usr/bin/udevadm", "udevadm\0settle\0--timeout=20\0")
+        settle.Timeout = 25000
+        const settled = linux.RunTool(settle)
+        match settled {
+            Ok(end): {
+                if end.ExitCode != 0 || end.Signal != 0 || end.TimedOut {
+                    log.Line("udev still busy after 20 s, deciding the renderer anyway")
+                }
+            }
+            Err(error): log.Line("udev still busy after 20 s, deciding the renderer anyway")
+        }
+    }
+    var hardware = false
+    var nvidia = false
+    const cards = DrmCards()
+    var index = 0
+    while index < cards.Len() {
+        const driver = DriverOf("/sys/class/drm/" + cards.At(index) + "/device/uevent")
+        index += 1
+        if text.StartsWith(driver, "nvidia") || text.StartsWith(driver, "tegra") {
+            hardware = true
+            nvidia = true
+            continue
+        }
+        if HardwareGPUDriver(driver) {
+            hardware = true
+        }
+    }
+    const mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+    if !nvidia && sysfiles.Exists(mesa) {
+        settings.Set("__EGL_VENDOR_LIBRARY_FILENAMES", mesa)
+    }
+    if !hardware {
+        ForceSoftware(&settings)
+        log.Line("no HW GPU driver: forcing software render (llvmpipe/pixman/cairo)")
+        return
+    }
+    settings.Unset("LIBGL_ALWAYS_SOFTWARE")
+    settings.Unset("GALLIUM_DRIVER")
+    settings.Unset("WLR_RENDERER")
+    settings.Unset("WLR_RENDERER_ALLOW_SOFTWARE")
+    if settings.Get("GSK_RENDERER") == "cairo" {
+        settings.Unset("GSK_RENDERER")
+    }
+    log.Line("HW GPU driver present: native render")
+}
+
+fn connectedCard(card String) bool {
+    const names = sysfiles.ChildrenWith("/sys/class/drm", card + "-")
+    var index = 0
+    while index < names.Len() {
+        const status = sysfiles.Trimmed("/sys/class/drm/" + names.At(index) + "/status")
+        index += 1
+        if status == "connected" || status == "unknown" return true
+    }
+    false
+}
+
+fn firmwareFramebuffer(card String) bool {
+    const driver = DriverOf("/sys/class/drm/" + card + "/device/uevent")
+    oneWord(driver, "simple-framebuffer simpledrm efidrm vesadrm ofdrm")
+}
+
+fn displayReady() bool {
+    const cards = DrmCards()
+    var index = 0
+    while index < cards.Len() {
+        const card = cards.At(index)
+        index += 1
+        if firmwareFramebuffer(card) continue
+        if connectedCard(card) return true
+    }
+    false
+}
+
+fn bootDisplayDevice() String {
+    const devices = sysfiles.Children("/sys/bus/pci/devices")
+    var index = 0
+    while index < devices.Len() {
+        const path = "/sys/bus/pci/devices/" + devices.At(index)
+        index += 1
+        if sysfiles.Trimmed(path + "/boot_vga") == "1" return path
+    }
+    ""
+}
+
+fn firstCardOf(device String) String {
+    const cards = sysfiles.ChildrenWith(device + "/drm", "card")
+    var index = 0
+    while index < cards.Len() {
+        const card = cards.At(index)
+        index += 1
+        if !text.Contains(card, "-") return text.Copy(card)
+    }
+    ""
+}
+
+fn nodeUsable(path String) bool {
+    if !linux.Writable(path) return false
+    const opened = linux.OpenToRead(path) else {
+        return false
+    }
+    linux.CloseDescriptor(opened)
+    true
+}
+
+fn nodesUsable(devices texts.List) bool {
+    var index = 0
+    while index < devices.Len() {
+        const device = devices.At(index)
+        index += 1
+        if !nodeUsable(device) return false
+        const card = sysfiles.Base(device)
+        const renders = sysfiles.ChildrenWith("/sys/class/drm/" + card + "/device/drm", "renderD")
+        var at = 0
+        while at < renders.Len() {
+            const node = "/dev/dri/" + renders.At(at)
+            at += 1
+            if !nodeUsable(node) return false
+        }
+    }
+    true
+}
+
+fn addDevice(&devices texts.List, card String) void {
+    const path = "/dev/dri/" + card
+    var index = 0
+    while index < devices.Len() {
+        if devices.At(index) == path return
+        index += 1
+    }
+    devices.Append($path)
+}
+
+fn DrmDevices(&settings sysfiles.Settings, log SessionLog) void {
+    const boot = bootDisplayDevice()
+    var waited = 0
+    var looking = true
+    while looking && waited < 150 {
+        if boot != "" && firstCardOf(boot) != "" {
+            looking = false
+            continue
+        }
+        if boot == "" && displayReady() {
+            looking = false
+            continue
+        }
+        linux.Pause(100)
+        waited += 1
+    }
+    var bootCard = ""
+    if boot != "" {
+        bootCard = firstCardOf(boot)
+    }
+    var devices = texts.NewList()
+    if bootCard != "" && connectedCard(bootCard) {
+        addDevice(&devices, bootCard)
+    }
+    const cards = DrmCards()
+    var index = 0
+    while index < cards.Len() {
+        const card = cards.At(index)
+        index += 1
+        if firmwareFramebuffer(card) continue
+        if connectedCard(card) {
+            addDevice(&devices, card)
+        }
+    }
+    if devices.Len() == 0 && bootCard != "" {
+        addDevice(&devices, bootCard)
+    }
+    var ticks = 0
+    while devices.Len() > 0 && ticks < 100 && !nodesUsable(devices) {
+        linux.Pause(100)
+        ticks += 1
+    }
+    if devices.Len() == 0 {
+        log.Line(
+            "no display GPU found after " + format.I32(waited) + " ticks, letting wlroots choose"
+        )
+        RenderDevice(&settings, log)
+        return
+    }
+    const list = texts.Join(devices, ":")
+    settings.Set("WLR_DRM_DEVICES", list)
+    log.Line(
+        "WLR_DRM_DEVICES=" + list + " (boot_vga=" + orNone(bootCard) + " after " +
+        format.I32(waited) + " ticks, nodes accessible after " + format.I32(ticks) +
+        " ticks)"
+    )
+    RenderDevice(&settings, log)
+}
+
+fn orNone(value String) String {
+    if value == "" return "none"
+    text.Copy(value)
+}
+
+fn RenderDevice(&settings sysfiles.Settings, log SessionLog) void {
+    if settings.Get("WLR_RENDER_DRM_DEVICE") != "" return
+    if settings.Get("WLR_RENDERER") == "pixman" return
+    const cards = DrmCards()
+    var index = 0
+    while index < cards.Len() {
+        const card = cards.At(index)
+        index += 1
+        if sysfiles.ChildrenWith("/sys/class/drm", card + "-").Len() == 0 continue
+        if sysfiles.ChildrenWith("/sys/class/drm/" + card + "/device/drm", "renderD").Len() > 0 return
+    }
+    const renders = sysfiles.ChildrenWith("/sys/class/drm", "renderD")
+    index = 0
+    while index < renders.Len() {
+        const render = renders.At(index)
+        index += 1
+        if HardwareGPUDriver(DriverOf("/sys/class/drm/" + render + "/device/uevent")) {
+            settings.Set("WLR_RENDER_DRM_DEVICE", "/dev/dri/" + render)
+            log.Line("display has no render node, rendering on /dev/dri/" + render)
+            return
+        }
+    }
+}
+
+fn AwaitPath(path String, ticks i32) i32 {
+    var waited = 0
+    while waited < ticks && !sysfiles.Exists(path) {
+        linux.Pause(100)
+        waited += 1
+    }
+    waited
+}

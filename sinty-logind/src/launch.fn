@@ -1,0 +1,349 @@
+package sinty.logind
+
+import linux
+import sinty.login
+import std.bytes
+import std.format
+import std.text
+import sysfiles
+import texts
+
+fn launchTask(name String) bool {
+    name == "compositor" || name == "greeter-client"
+}
+
+fn LaunchMain(chosen String) i32 {
+    if chosen == "compositor" return runCompositor()
+    runGreeterClient()
+}
+
+fn touch(path String) void {
+    const opened = linux.OpenToAppend(path) else {
+        return
+    }
+    linux.CloseDescriptor(opened)
+}
+
+fn uptimeSeconds() i64 {
+    const fields = texts.Fields(sysfiles.FirstLine("/proc/uptime"))
+    if fields.Len() == 0 return 0
+    const whole = texts.Cut(fields.At(0), ".")
+    var value i64 = 0
+    var at u64 = 0
+    const size = text.ByteLen(whole.Before)
+    while at < size {
+        const code = texts.ByteAt(whole.Before, at)
+        const digit = i64.From(code - 48) else {
+            return value
+        }
+        value = value * 10 + digit
+        at += 1
+    }
+    value
+}
+
+fn commandLineHas(word String) bool {
+    const words = texts.Fields(sysfiles.FirstLine("/proc/cmdline"))
+    var index = 0
+    while index < words.Len() {
+        if words.At(index) == word return true
+        index += 1
+    }
+    false
+}
+
+fn programRunning(name String) bool {
+    const entries = sysfiles.Children("/proc")
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        const first = texts.ByteAt(entry, 0)
+        if first < 48 || first > 57 continue
+        const line = sysfiles.FirstLine("/proc/" + entry + "/cmdline")
+        const argv = texts.Split(line, 0)
+        if argv.Len() == 0 continue
+        if sysfiles.Base(argv.At(0)) == name return true
+    }
+    false
+}
+
+fn removeFlat(directory String) void {
+    const names = sysfiles.Children(directory)
+    var index = 0
+    while index < names.Len() {
+        discard linux.RemovePath(directory + "/" + names.At(index))
+        index += 1
+    }
+    discard linux.RemoveEmptyDirectory(directory)
+}
+
+fn copyFlat(from String, to String) bool {
+    const names = sysfiles.Children(from)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const copied = linux.CopyFile(from + "/" + name, to + "/" + name, 420)
+        match copied {
+            Ok: {}
+            Err(error): {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn withoutLines(content String, dropped texts.List) String {
+    const lines = texts.Split(content, 10)
+    var kept = ""
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if index == lines.Len() && line == "" continue
+        var drop = false
+        var at = 0
+        while at < dropped.Len() {
+            if text.Contains(line, dropped.At(at)) {
+                drop = true
+            }
+            at += 1
+        }
+        if drop continue
+        kept = kept + line + "\n"
+    }
+    kept
+}
+
+fn writeFile(path String, content String) bool {
+    const written = sysfiles.WriteAtomic(path, content, 420)
+    match written {
+        Ok: true
+        Err(reason): false
+    }
+}
+
+fn loginScreenConfig(locked String, log login.SessionLog) String {
+    const custom = "/var/lib/singularity/login-screen/labwc"
+    const merged = "/run/singularity/labwc-login-screen"
+    if !sysfiles.Exists(custom) return text.Copy(locked)
+    removeFlat(merged)
+    if !sysfiles.MakeDirectories(merged) return text.Copy(locked)
+    if !copyFlat(locked, merged) return text.Copy(locked)
+    if sysfiles.Exists(custom + "/rc.xml") {
+        var closing = texts.NewList()
+        closing.Append("</labwc_config>")
+        var opening = texts.NewList()
+        opening.Append("<?xml")
+        opening.Append("<labwc_config>")
+        opening.Append("</labwc_config>")
+        const base = withoutLines(login.ReadWhole(locked + "/rc.xml"), closing)
+        const extra = withoutLines(login.ReadWhole(custom + "/rc.xml"), opening)
+        if !writeFile(merged + "/rc.xml", base + extra + "</labwc_config>\n") return text.Copy(locked)
+    }
+    if sysfiles.Exists(custom + "/output.xml") {
+        discard linux.CopyFile(custom + "/output.xml", merged + "/output.xml", 420)
+    }
+    if sysfiles.Exists(custom + "/environment") {
+        discard linux.CopyFile(custom + "/environment", merged + "/environment", 420)
+    }
+    log.Line("compositor: using the login screen settings from " + custom)
+    merged
+}
+
+fn prepareSessionDirectory(&settings sysfiles.Settings) void {
+    const directory = "/run/singularity/labwc-session"
+    if !sysfiles.MakeDirectories(directory) return
+    discard linux.RemovePath(directory + "/rc.xml")
+    discard linux.RemovePath(directory + "/menu.xml")
+    const group = sysfiles.GroupID("singularity-session")
+    if group < 0 return
+    const owned = linux.ChangeOwner(directory, -1, group)
+    match owned {
+        Ok: {}
+        Err(error): {
+            return
+        }
+    }
+    const moded = linux.ChangeMode(directory, 1528)
+    match moded {
+        Ok: {}
+        Err(error): {
+            return
+        }
+    }
+    settings.Set("LABWC_SESSION_RC", directory + "/rc.xml")
+    settings.Set("LABWC_SESSION_MENU", directory + "/menu.xml")
+}
+
+fn exitStatus(ended linux.Ended) i32 {
+    if ended.Signal != 0 return 128 + ended.Signal
+    ended.Code
+}
+
+fn superviseChild(program linux.Program) Result<i32, String> {
+    const signals = linux.WatchSignals("1 2 15 17") else {
+        return .Err("cannot watch signals")
+    }
+    const child = linux.Start(program) else error {
+        return .Err("cannot start " + program.Path + ": " + linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    const poller = linux.NewPoller() else {
+        return .Err("cannot wait for signals")
+    }
+    discard poller.Watch(signals, 1)
+    while true {
+        discard poller.Wait(-1)
+        var draining = true
+        while draining {
+            const arrived = linux.NextSignal(signals) else {
+                draining = false
+                continue
+            }
+            if arrived.Number == 0 {
+                draining = false
+                continue
+            }
+            if arrived.Number != 17 {
+                discard linux.Signal(child, 15)
+                continue
+            }
+            const ended = linux.Collect(child) else {
+                continue
+            }
+            if ended.Any() return .Ok(exitStatus(ended))
+        }
+    }
+    .Ok(1)
+}
+
+fn runCompositor() i32 {
+    const runtime = "/run/singularity"
+    discard sysfiles.MakeDirectories(runtime)
+    const log = login.NewSessionLog(runtime)
+    var settings = login.ProcessEnvironment()
+    settings.Set("XDG_RUNTIME_DIR", runtime)
+    settings.Unset("WAYLAND_DISPLAY")
+    login.ApplyLocale(&settings, log)
+    login.SoftRenderBackstop(&settings, log)
+    const softMark = runtime + "/render-software"
+    const software = sysfiles.Exists(softMark) || sysfiles.Exists("/etc/singularity/render-software") ||
+        commandLineHas("sinty.render=software")
+    if software {
+        login.ForceSoftware(&settings)
+        log.Line("compositor: software render (WLR_RENDERER=pixman)")
+    }
+    login.DrmDevices(&settings, log)
+    touch(runtime + "/compositor-taking-over")
+    const released = runtime + "/boot-splash-master-released"
+    var ticks = 0
+    while !sysfiles.Exists(released) && programRunning("singularity-boot-splash") && ticks < 100 {
+        linux.Pause(100)
+        ticks += 1
+    }
+    var marker = "no"
+    if sysfiles.Exists(released) {
+        marker = "yes"
+    }
+    log.Line(
+        "compositor: DRM master free after " + format.I32(ticks) + " ticks (marker=" + marker + ")"
+    )
+    log.Line(
+        "persistent compositor starting (DRM backend) on " + runtime + ", socket wayland-0"
+    )
+    const config = loginScreenConfig("/usr/share/singularity/labwc-locked", log)
+    prepareSessionDirectory(&settings)
+    const started = uptimeSeconds()
+    var program = linux.NewProgram(
+        linux.FindProgram("labwc"),
+        "labwc\0-C\0" + config + "\0"
+    )
+    program.Environment = login.EnvironmentBlock(settings)
+    program.Output = 1
+    const errors = linux.OpenToAppend(runtime + "/labwc.log") else {
+        program.Error = 2
+        return finishCompositor(program, settings, started, softMark, log)
+    }
+    program.Error = errors
+    finishCompositor(program, settings, started, softMark, log)
+}
+
+fn finishCompositor(
+    program linux.Program,
+    settings sysfiles.Settings,
+    started i64,
+    softMark String,
+    log login.SessionLog
+) i32 {
+    const supervised = superviseChild(program)
+    const status = match supervised {
+        Ok(value): value
+        Err(reason): {
+            log.Line("compositor: " + reason)
+            1
+        }
+    }
+    const lived = uptimeSeconds() - started
+    const gpu = settings.Get("WLR_RENDERER") != "pixman"
+    if gpu && status != 0 && status != 143 && lived < 15 {
+        touch(softMark)
+        log.Line(
+            "compositor: GPU rendering failed at start (exit " + format.I32(status) + " after " +
+            format.I64(lived) + "s), restarting with software render"
+        )
+        return status
+    }
+    log.Line(
+        "compositor: exited " + format.I32(status) + " after " + format.I64(lived) +
+        "s, restarting with the same renderer"
+    )
+    status
+}
+
+fn runGreeterClient() i32 {
+    const runtime = "/run/singularity"
+    const home = "/run/user/102"
+    var settings = login.ProcessEnvironment()
+    settings.Set("XDG_RUNTIME_DIR", runtime)
+    settings.Set("WAYLAND_DISPLAY", "wayland-0")
+    settings.Set("HOME", home)
+    settings.Set("XDG_CACHE_HOME", home + "/.cache")
+    settings.Set("XDG_CONFIG_HOME", home + "/.config")
+    discard sysfiles.MakeDirectories(home + "/.cache")
+    discard sysfiles.MakeDirectories(home + "/.config")
+    const log = login.NewSessionLog(runtime)
+    login.ApplyLocale(&settings, log)
+    login.SoftRenderBackstop(&settings, log)
+    const socket = runtime + "/wayland-0"
+    const ticks = login.AwaitPath(socket, 100)
+    if !sysfiles.Exists(socket) {
+        log.Line(
+            "greeter-client: " + socket + " never appeared after " + format.I32(ticks) +
+            " ticks, aborting"
+        )
+        return 1
+    }
+    log.Line(
+        "greeter-client: compositor socket up after " + format.I32(ticks) +
+        " ticks, connecting as client"
+    )
+    touch(runtime + "/greeter-ready")
+    log.Line("greeter-ready written")
+    var program = linux.NewProgram(
+        linux.FindProgram("dbus-run-session"),
+        "dbus-run-session\0--\0/usr/bin/singularity-greeter\0"
+    )
+    program.Environment = login.EnvironmentBlock(settings)
+    program.Output = 1
+    program.Error = 2
+    const supervised = superviseChild(program)
+    match supervised {
+        Ok(value): value
+        Err(reason): {
+            log.Line("greeter-client: " + reason)
+            1
+        }
+    }
+}

@@ -97,6 +97,7 @@ fn main(arguments [String]) i32 {
     for value in arguments {
         args.Append(text.Copy(value))
     }
+    if args.Len() > 0 && launchTask(args.At(0)) return LaunchMain(args.At(0))
     const asked = readOptions(args)
     if asked.help {
         complain(asked.usage)

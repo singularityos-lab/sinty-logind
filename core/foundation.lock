@@ -1,10 +1,10 @@
 format foundation.lock/v1
 root sinty.login 1.0.0
 target linux
-package linux 0.2.3 sha256:ae323bd81ab1fd85622be648391e1d5c337015aefcea26d5fc11347dc3585752 registry foundation
+package linux 0.2.10 sha256:e85d9df107db0a056a6eb085922bd3277f109b52ddd20c4914f6ff9f05889b4d registry foundation
 package pam 0.2.0 sha256:348ab6370f10f512c059b826bddee737fab75a60b4e3ef49e8766439bde7387b registry foundation
 package sysfiles 0.1.5 sha256:be21c7606b41621a88bd5ba5298d55ed69b616302b321cd05861dfc69a7d67a3 registry foundation
-package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
+package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
 edge linux texts
 edge pam texts
 edge sinty.login linux
