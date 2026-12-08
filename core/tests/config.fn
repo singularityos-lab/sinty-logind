@@ -1,5 +1,6 @@
 package sinty.login
 
+import linux
 import std.env
 import std.format
 import std.fs
@@ -57,3 +58,58 @@ test "configurations are read as the reference reads them" {
     }
     expect(out == expected)
 }
+
+test "a copy written by an older system takes the greeter of the image" {
+    const image = ParseConfig(
+        "[terminal]\nvt = 1\n\n[default_session]\n" +
+        "command = \"/usr/libexec/sinty-logind greeter-client\"\nuser = \"greeter\"\n"
+    )
+    const kept = ParseConfig(
+        "[terminal]\nvt = 2\n\n[default_session]\n" +
+        "command = \"/usr/bin/singularity-greeter-client\"\nuser = \"greeter\"\n"
+    )
+    const settled = SettleConfig(image, kept)
+    expect(settled.DefaultCommand == "/usr/libexec/sinty-logind greeter-client")
+    expect(settled.DefaultUser == "greeter")
+    expect(settled.VT == 2)
+    expect(!settled.HasInitial)
+}
+
+test "a login without asking keeps its user and follows the greeter of the image" {
+    const image = ParseConfig("[default_session]\ncommand = \"new-greeter\"\n")
+    const kept = ParseConfig(
+        "[default_session]\ncommand = \"old-greeter\"\n\n" +
+        "[initial_session]\ncommand = \"old-greeter\"\nuser = \"mirko\"\n"
+    )
+    const settled = SettleConfig(image, kept)
+    expect(settled.HasInitial)
+    expect(settled.InitialUser == "mirko")
+    expect(settled.InitialCommand == "new-greeter")
+}
+
+test "the live image keeps the installer as its first session" {
+    const live = ParseConfig(
+        "[default_session]\ncommand = \"greeter\"\n\n" +
+        "[initial_session]\ncommand = \"install-session\"\nuser = \"root\"\n"
+    )
+    const settled = SettleConfig(live, live)
+    expect(settled.DefaultCommand == "greeter")
+    expect(settled.HasInitial)
+    expect(settled.InitialCommand == "install-session")
+    expect(settled.InitialUser == "root")
+}
+
+test "a missing image configuration leaves the installed one as it is" {
+    const path = testdata() + "/settled-greetd.toml"
+    sysfiles.WriteAtomic(path, "[default_session]\ncommand = \"only\"\n", 420) else {
+        fail("the configuration cannot be written")
+        return
+    }
+    const loaded = LoadSettledConfig(path, testdata() + "/no-such-image.toml")
+    match loaded {
+        Ok(found): expect(found.DefaultCommand == "only")
+        Err(reason): fail(reason)
+    }
+    discard linux.RemovePath(path)
+}
+

@@ -111,7 +111,7 @@ fn main(arguments [String]) i32 {
     const sealed = sealedlog.Open("logind")
     // A machine without a sealed log has nowhere to put the event.
     discard sealed.Log("start")
-    const loaded = login.LoadConfig(asked.config)
+    const loaded = login.LoadSettledConfig(asked.config, login.ImageConfigPath())
     const config = match loaded {
         Ok(found): found
         Err(reason): {

@@ -25,6 +25,12 @@ fn DefaultConfigPath() String {
     "/etc/greetd/config.toml"
 }
 
+// Returns where the image keeps its own configuration, which a copy
+// installed under `/etc` cannot shadow.
+fn ImageConfigPath() String {
+    "/usr/share/sinty/greetd.toml"
+}
+
 fn hexValue(code u64) i64 {
     var digit u64 = 99
     if code >= 48 && code <= 57 {
@@ -258,4 +264,40 @@ fn LoadConfig(path String) Result<Config, String> {
         return .Err("read " + path + ": is a directory")
     }
     .Ok(ParseConfig(content))
+}
+
+// Takes the commands from the image and only the terminal and who logs
+// in without asking from the installed copy, so a copy written by an
+// older system never names a program the image no longer ships.
+fn SettleConfig(image Config, kept Config) Config {
+    var out = Config {
+        VT = kept.VT
+        DefaultCommand = text.Copy(image.DefaultCommand)
+        DefaultUser = text.Copy(image.DefaultUser)
+        HasInitial = kept.HasInitial
+        InitialCommand = text.Copy(kept.InitialCommand)
+        InitialUser = text.Copy(kept.InitialUser)
+    }
+    if !kept.HasInitial return out
+    if kept.InitialCommand == kept.DefaultCommand {
+        out.InitialCommand = text.Copy(image.DefaultCommand)
+        return out
+    }
+    if image.HasInitial {
+        out.InitialCommand = text.Copy(image.InitialCommand)
+    }
+    out
+}
+
+// Reads the installed configuration and settles it against the one of
+// the image, when the image has one that names a greeter.
+fn LoadSettledConfig(path String, imagePath String) Result<Config, String> {
+    const kept = LoadConfig(path) else error {
+        return .Err(error)
+    }
+    const image = LoadConfig(imagePath) else {
+        return .Ok(kept)
+    }
+    if image.DefaultCommand == "" return .Ok(kept)
+    .Ok(SettleConfig(image, kept))
 }
