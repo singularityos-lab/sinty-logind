@@ -375,7 +375,8 @@ fn RenderDevice(&settings sysfiles.Settings, log SessionLog) void {
         const card = cards.At(index)
         index += 1
         if sysfiles.ChildrenWith("/sys/class/drm", card + "-").Len() == 0 continue
-        if sysfiles.ChildrenWith("/sys/class/drm/" + card + "/device/drm", "renderD").Len() > 0 return
+        const nodes = sysfiles.ChildrenWith("/sys/class/drm/" + card + "/device/drm", "renderD")
+        if nodes.Len() > 0 return
     }
     const renders = sysfiles.ChildrenWith("/sys/class/drm", "renderD")
     index = 0

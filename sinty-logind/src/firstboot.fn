@@ -1,0 +1,273 @@
+package sinty.logind
+
+import linux
+import sinty.login
+import std.format
+import std.text
+import sysfiles
+import texts
+
+fn firstBootMarker() String {
+    "/var/lib/sinty/.oobe-done"
+}
+
+fn touchscreenPresent() bool {
+    const entries = sysfiles.ChildrenWith("/run/udev/data", "c13:")
+    var index = 0
+    while index < entries.Len() {
+        const lines = texts.Split(login.ReadWhole("/run/udev/data/" + entries.At(index)), 10)
+        index += 1
+        if lines.Contains("E:ID_INPUT_TOUCHSCREEN=1") return true
+    }
+    false
+}
+
+fn markGreeterReady(log login.SessionLog, open bool) void {
+    discard sysfiles.MakeDirectories("/run/singularity")
+    const marker = "/run/singularity/greeter-ready"
+    const opened = linux.OpenToAppend(marker) else {
+        log.Line("greeter-ready write failed")
+        return
+    }
+    linux.CloseDescriptor(opened)
+    if open {
+        discard linux.ChangeMode(marker, 438)
+    }
+    log.Line("greeter-ready written")
+}
+
+fn awaitSplash(log login.SessionLog, limit i32) void {
+    const ticks = login.AwaitPath("/run/singularity/boot-splash-up", limit)
+    if sysfiles.Exists("/run/singularity/boot-splash-up") {
+        log.Line("boot-splash-up seen after " + format.I32(ticks) + " ticks")
+        return
+    }
+    log.Line("boot-splash-up not seen within " + format.I32(limit) + " ticks, proceeding")
+}
+
+fn privateDirectories(&settings sysfiles.Settings, runtime String, log login.SessionLog) void {
+    discard sysfiles.MakeDirectories(runtime)
+    settings.Set("XDG_CONFIG_HOME", runtime + "/.config")
+    settings.Set("XDG_CACHE_HOME", runtime + "/.cache")
+    discard sysfiles.MakeDirectories(runtime + "/.config")
+    discard sysfiles.MakeDirectories(runtime + "/.cache")
+    log.Line("XDG_CACHE_HOME=" + runtime + "/.cache XDG_CONFIG_HOME=" + runtime + "/.config")
+}
+
+fn superviseWith(settings sysfiles.Settings, path String, arguments String, errors String) i32 {
+    var program = linux.NewProgram(path, arguments)
+    program.Environment = login.EnvironmentBlock(settings)
+    program.Output = 1
+    program.Error = 2
+    if errors != "" {
+        match linux.OpenToAppend(errors) {
+            Ok(sink): {
+                program.Error = sink
+            }
+            Err(error): {}
+        }
+    }
+    const status = match superviseChild(program) {
+        Ok(value): value
+        Err(reason): 1
+    }
+    if program.Error > 2 {
+        linux.CloseDescriptor(program.Error)
+    }
+    status
+}
+
+fn compositorOnBus(settings sysfiles.Settings, command String, log login.SessionLog) i32 {
+    const errors = runtimeOf(settings) + "/labwc.log"
+    const labwc = linux.FindProgram("labwc")
+    const ownBus = settings.Get("DBUS_SESSION_BUS_ADDRESS") == "" &&
+        settings.Get("GDM_SESSION_DBUS_ADDRESS") == ""
+    const runner = linux.FindProgram("dbus-run-session")
+    if ownBus && runner != "" {
+        log.Line("launching labwc under dbus-run-session: -s " + command)
+        return superviseWith(
+            settings,
+            runner,
+            "dbus-run-session\0--\0" + labwc + "\0-s\0" + command + "\0",
+            errors
+        )
+    }
+    log.Line("launching labwc without a new session bus: -s " + command)
+    superviseWith(settings, labwc, "labwc\0-s\0" + command + "\0", errors)
+}
+
+fn runFirstBoot() i32 {
+    if sysfiles.Exists(firstBootMarker()) return 0
+    var settings = login.ProcessEnvironment()
+    settings.Set("ATOM_OOBE_APPLY", "1")
+    settings.Set("XDG_RUNTIME_DIR", "/run/singularity")
+    settings.Set("WAYLAND_DISPLAY", "wayland-0")
+    settings.Set("HOME", "/run/user/0")
+    settings.Set("XDG_CACHE_HOME", "/run/user/0/.cache")
+    settings.Set("XDG_CONFIG_HOME", "/run/user/0/.config")
+    discard sysfiles.MakeDirectories("/run/user/0/.cache")
+    discard sysfiles.MakeDirectories("/run/user/0/.config")
+    const log = login.NewSessionLog("/run/singularity")
+    login.ApplyLocale(&settings, log)
+    login.SoftRenderBackstop(&settings, log)
+    settings.Set("GSK_RENDERER", "cairo")
+    settings.Set("LIBGL_ALWAYS_SOFTWARE", "1")
+    settings.Set("GALLIUM_DRIVER", "llvmpipe")
+    log.Line("oobe: forcing software render (GSK_RENDERER=cairo) for the wizard")
+    const socket = "/run/singularity/wayland-0"
+    var attempts = 0
+    var ticks = 0
+    while sysfiles.Exists("/run/atom/installed") && attempts < 5 {
+        ticks = 0
+        var limit = 300
+        while !sysfiles.Exists(socket) && ticks < limit {
+            if sysfiles.Exists("/run/singularity/compositor-taking-over") {
+                limit = 1800
+            }
+            linux.Pause(100)
+            ticks += 1
+        }
+        if !sysfiles.Exists(socket) break
+        attempts += 1
+        log.Line(
+            "oobe: compositor socket up (" + format.I32(ticks) +
+            " ticks), running OOBE as client (attempt " + format.I32(attempts) + ")"
+        )
+        markGreeterReady(log, false)
+        var keyboard = "0"
+        if touchscreenPresent() {
+            keyboard = "1"
+        }
+        const status = superviseWith(
+            settings,
+            linux.FindProgram("dbus-run-session"),
+            "dbus-run-session\0--\0" + selfPath() + "\0installer\0--oobe-client\0" + keyboard +
+            "\0",
+            ""
+        )
+        if sysfiles.Exists(firstBootMarker()) {
+            log.Line(
+                "oobe: provisioning complete (rc=" + format.I32(status) +
+                "), handing over to greetd"
+            )
+            return 0
+        }
+        log.Line(
+            "oobe: installer exited rc=" + format.I32(status) + " without completing, retrying"
+        )
+        linux.Pause(1000)
+    }
+    if attempts >= 5 {
+        log.Line(
+            "oobe: giving up after " + format.I32(attempts) + " attempts, falling back to greeter"
+        )
+        return 1
+    }
+    log.Line("oobe: compositor socket absent (" + format.I32(ticks) + " ticks), fallback own-labwc")
+    settings.Set("XDG_RUNTIME_DIR", "/run/user/0")
+    settings.Set("HOME", "/run/user/0")
+    settings.Unset("WAYLAND_DISPLAY")
+    privateDirectories(&settings, "/run/user/0", log)
+    awaitSplash(log, 50)
+    markGreeterReady(log, true)
+    linux.Pause(300)
+    compositorOnBus(settings, selfPath() + " installer --oobe", log)
+}
+
+fn runInstallSession() i32 {
+    var settings = login.ProcessEnvironment()
+    var runtime = text.Copy(settings.Get("XDG_RUNTIME_DIR"))
+    if runtime == "" {
+        runtime = "/run/user/0"
+    }
+    settings.Set("XDG_RUNTIME_DIR", runtime)
+    settings.Set("HOME", runtime)
+    const log = login.NewSessionLog(runtime)
+    privateDirectories(&settings, runtime, log)
+    discard runQuietly(settings, "singularity-render-setup", "", 30000)
+    const system = sysfiles.ReadSettings("/etc/environment")
+    var index = 0
+    while index < system.Len() {
+        const name = system.NameAt(index)
+        index += 1
+        settings.Set(name, system.Get(name))
+    }
+    login.SoftRenderBackstop(&settings, log)
+    login.DrmDevices(&settings, log)
+    awaitSplash(log, 50)
+    markGreeterReady(log, true)
+    touch("/run/singularity/compositor-taking-over")
+    var ticks = 0
+    const released = "/run/singularity/boot-splash-master-released"
+    while !sysfiles.Exists(released) && programRunning("singularity-boot-splash") && ticks < 100 {
+        linux.Pause(100)
+        ticks += 1
+    }
+    var marker = "no"
+    if sysfiles.Exists(released) {
+        marker = "yes"
+    }
+    log.Line(
+        "installer: DRM master free after " + format.I32(ticks) + " ticks (marker=" + marker + ")"
+    )
+    settings.Set("LIBSEAT_BACKEND", "builtin")
+    log.Line("LIBSEAT_BACKEND=builtin (installer only: seatd may be absent at install time)")
+    log.Line("installer: launching labwc")
+    const command = selfPath() + " installer"
+    var status = installCompositor(settings, runtime, command)
+    if settings.Get("WLR_RENDERER") != "pixman" && status != 0 && status != 143 {
+        log.Line(
+            "installer: labwc exited " + format.I32(status) + ", restarting with software render"
+        )
+        touch("/run/singularity/render-software")
+        settings.Set("WLR_RENDERER", "pixman")
+        settings.Set("WLR_RENDERER_ALLOW_SOFTWARE", "1")
+        settings.Set("LIBGL_ALWAYS_SOFTWARE", "1")
+        settings.Set("GALLIUM_DRIVER", "llvmpipe")
+        settings.Set("GSK_RENDERER", "cairo")
+        status = installCompositor(settings, runtime, command)
+    }
+    log.Line("installer: labwc exited " + format.I32(status))
+    status
+}
+
+fn installCompositor(settings sysfiles.Settings, runtime String, command String) i32 {
+    superviseWith(
+        settings,
+        linux.FindProgram("dbus-run-session"),
+        "dbus-run-session\0--\0" + linux.FindProgram("labwc") + "\0-s\0" + command + "\0",
+        runtime + "/labwc.log"
+    )
+}
+
+fn runInstaller(arguments texts.List) i32 {
+    var settings = login.ProcessEnvironment()
+    settings.Set("PATH", "/usr/bin:/usr/sbin")
+    if arguments.Len() >= 3 && arguments.At(1) == "--oobe-client" {
+        if arguments.At(2) == "1" {
+            const keyboard = "singularity-desktop\0--keyboard\0"
+            startAside(settings, "/usr/bin/singularity-desktop", keyboard, "")
+        }
+        return superviseWith(
+            settings,
+            "/usr/bin/singularity-installer",
+            "singularity-installer\0--oobe\0",
+            ""
+        )
+    }
+    if sysfiles.Exists("/usr/bin/singularity-splash") {
+        var runtime = text.Copy(settings.Get("XDG_RUNTIME_DIR"))
+        if runtime == "" {
+            runtime = "/run/user/0"
+        }
+        discard linux.RemovePath(runtime + "/singularity-shell-ready")
+        startAside(settings, "/usr/bin/singularity-splash", "singularity-splash\0", "")
+    }
+    var passed = "singularity-installer\0"
+    var index = 1
+    while index < arguments.Len() {
+        passed = passed + arguments.At(index) + "\0"
+        index += 1
+    }
+    superviseWith(settings, "/usr/bin/singularity-installer", passed, "")
+}

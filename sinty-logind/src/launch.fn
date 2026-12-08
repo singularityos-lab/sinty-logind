@@ -2,18 +2,29 @@ package sinty.logind
 
 import linux
 import sinty.login
-import std.bytes
 import std.format
 import std.text
 import sysfiles
 import texts
 
 fn launchTask(name String) bool {
-    name == "compositor" || name == "greeter-client"
+    const tasks = texts.Fields(
+        "compositor greeter-client desktop desktop-shell shortcut oobe install installer"
+    )
+    tasks.Contains(name)
 }
 
-fn LaunchMain(chosen String) i32 {
+fn LaunchMain(chosen String, arguments texts.List) i32 {
     if chosen == "compositor" return runCompositor()
+    if chosen == "desktop" return runDesktop()
+    if chosen == "desktop-shell" return runDesktopShell()
+    if chosen == "oobe" return runFirstBoot()
+    if chosen == "install" return runInstallSession()
+    if chosen == "installer" return runInstaller(arguments)
+    if chosen == "shortcut" {
+        if arguments.Len() < 2 return 2
+        return sendShortcut(arguments.At(1))
+    }
     runGreeterClient()
 }
 
@@ -141,7 +152,8 @@ fn loginScreenConfig(locked String, log login.SessionLog) String {
         opening.Append("</labwc_config>")
         const base = withoutLines(login.ReadWhole(locked + "/rc.xml"), closing)
         const extra = withoutLines(login.ReadWhole(custom + "/rc.xml"), opening)
-        if !writeFile(merged + "/rc.xml", base + extra + "</labwc_config>\n") return text.Copy(locked)
+        const joined = base + extra + "</labwc_config>\n"
+        if !writeFile(merged + "/rc.xml", joined) return text.Copy(locked)
     }
     if sysfiles.Exists(custom + "/output.xml") {
         discard linux.CopyFile(custom + "/output.xml", merged + "/output.xml", 420)
@@ -188,7 +200,8 @@ fn superviseChild(program linux.Program) Result<i32, String> {
         return .Err("cannot watch signals")
     }
     const child = linux.Start(program) else error {
-        return .Err("cannot start " + program.Path + ": " + linux.ErrorText(linux.ErrorNumber(error)))
+        const reason = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err("cannot start " + program.Path + ": " + reason)
     }
     const poller = linux.NewPoller() else {
         return .Err("cannot wait for signals")
@@ -229,7 +242,8 @@ fn runCompositor() i32 {
     login.ApplyLocale(&settings, log)
     login.SoftRenderBackstop(&settings, log)
     const softMark = runtime + "/render-software"
-    const software = sysfiles.Exists(softMark) || sysfiles.Exists("/etc/singularity/render-software") ||
+    const forced = sysfiles.Exists("/etc/singularity/render-software")
+    const software = sysfiles.Exists(softMark) || forced ||
         commandLineHas("sinty.render=software")
     if software {
         login.ForceSoftware(&settings)
