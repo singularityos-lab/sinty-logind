@@ -184,7 +184,7 @@ fn runInstallSession() i32 {
     settings.Set("HOME", runtime)
     const log = login.NewSessionLog(runtime)
     privateDirectories(&settings, runtime, log)
-    discard runQuietly(settings, "singularity-render-setup", "", 30000)
+    discard runQuietly(settings, "sinty-devadm", "render-setup\0", 30000)
     const system = sysfiles.ReadSettings("/etc/environment")
     var index = 0
     while index < system.Len() {

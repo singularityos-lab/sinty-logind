@@ -9,7 +9,7 @@ import texts
 
 fn launchTask(name String) bool {
     const tasks = texts.Fields(
-        "compositor greeter-client desktop desktop-shell shortcut oobe install installer"
+        "compositor greeter-client desktop oobe install installer"
     )
     tasks.Contains(name)
 }
@@ -17,14 +17,9 @@ fn launchTask(name String) bool {
 fn LaunchMain(chosen String, arguments texts.List) i32 {
     if chosen == "compositor" return runCompositor()
     if chosen == "desktop" return runDesktop()
-    if chosen == "desktop-shell" return runDesktopShell()
     if chosen == "oobe" return runFirstBoot()
     if chosen == "install" return runInstallSession()
     if chosen == "installer" return runInstaller(arguments)
-    if chosen == "shortcut" {
-        if arguments.Len() < 2 return 2
-        return sendShortcut(arguments.At(1))
-    }
     runGreeterClient()
 }
 

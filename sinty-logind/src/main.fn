@@ -97,10 +97,6 @@ fn main(arguments [String]) i32 {
     for value in arguments {
         args.Append(text.Copy(value))
     }
-    if sysfiles.Base(sysfiles.ProgramName()) == "singularity-shortcut" {
-        if args.Len() < 1 return 2
-        return sendShortcut(args.At(0))
-    }
     if args.Len() > 0 && launchTask(args.At(0)) return LaunchMain(args.At(0), args)
     const asked = readOptions(args)
     if asked.help {

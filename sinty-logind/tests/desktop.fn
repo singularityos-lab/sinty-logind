@@ -1,104 +1,14 @@
 package sinty.logind
 
-import linux
-import std.bytes
-import std.format
 import sysfiles
-import texts
-
-test "only bare action names pass to the shell" {
-    expect(validAction("toggle_launcher"))
-    expect(validAction("app:open.files-1"))
-    expect(!validAction(""))
-    expect(!validAction("toggle launcher"))
-    expect(!validAction("x'; rm"))
-    expect(!validAction("a/b"))
-}
-
-test "a path entry is put in front once" {
-    var settings = sysfiles.NoSettings()
-    prepend(&settings, "PATH", "/usr/bin")
-    expect(settings.Get("PATH") == "/usr/bin")
-    settings.Set("PATH", "/bin:/usr/bin")
-    prepend(&settings, "PATH", "/usr/bin")
-    expect(settings.Get("PATH") == "/bin:/usr/bin")
-    prepend(&settings, "PATH", "/home/u/bin")
-    expect(settings.Get("PATH") == "/home/u/bin:/bin:/usr/bin")
-}
-
-test "the session bus path comes from a unix address" {
-    var settings = sysfiles.NoSettings()
-    settings.Set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus,guid=abc")
-    expect(sessionBusPath(settings) == "/run/user/1000/bus")
-    settings.Set("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=/tmp/x")
-    expect(sessionBusPath(settings) == "")
-}
 
 test "the chosen renderer follows the setting first" {
     expect(chosenRenderer("hardware") == "gl")
     expect(chosenRenderer("software") == "cairo")
 }
 
-test "the crash mirror keeps the last lines" {
-    const log = textLines(5)
-    const file = temporaryFile("tail")
-    discard sysfiles.WriteAtomic(file, log, 420)
-    expect(lastLines(file, 2) == "line 4\nline 5\n")
-    discard linux.RemovePath(file)
-}
-
-fn textLines(count i32) String {
-    var content = ""
-    var index = 1
-    while index <= count {
-        content = content + "line " + format.I32(index) + "\n"
-        index += 1
-    }
-    content
-}
-
-fn temporaryFile(name String) String {
-    var directory = ""
-    const entries = texts.Split(linux.Environment(), 0)
-    var index = 0
-    while index < entries.Len() {
-        const parts = texts.Cut(entries.At(index), "=")
-        index += 1
-        if parts.Found && parts.Before == "TMPDIR" {
-            directory = parts.After + ""
-        }
-    }
-    if directory == "" {
-        directory = "/tmp"
-    }
-    directory + "/logind-" + name + "-" + format.U32(linux.Process())
-}
-
-test "this process belongs to its own process group" {
-    const self = format.U32(linux.Process())
-    expect(groupOf(self) != "")
-    expect(groupOf("no-such-process") == "")
-}
-
-test "a shortcut reaches a listener as one line" {
-    const path = temporaryFile("socket")
-    discard linux.RemovePath(path)
-    const listening = linux.ListenLocal(path) else {
-        panic("cannot listen")
-    }
-    const connected = linux.ConnectLocal(path, 1000) else {
-        panic("cannot connect")
-    }
-    discard linux.WriteAll(connected, bytes.FromText("toggle_launcher\n"))
-    linux.CloseDescriptor(connected)
-    const accepted = linux.Accept(listening) else {
-        panic("cannot accept")
-    }
-    const data = linux.ReadSome(accepted.Descriptor, 256) else {
-        panic("cannot read")
-    }
-    expect(texts.Lossy(data) == "toggle_launcher\n")
-    linux.CloseDescriptor(accepted.Descriptor)
-    linux.CloseDescriptor(listening)
-    discard linux.RemovePath(path)
+test "the guest account keeps its cache in the runtime directory" {
+    var settings = sysfiles.NoSettings()
+    guestCache(&settings, "")
+    expect(settings.Get("XDG_CACHE_HOME") == "")
 }

@@ -1,22 +1,14 @@
 package sinty.logind
 
-import dbus
 import linux
-import sealedlog
 import sinty.login
-import std.bytes
 import std.format
 import std.text
-import std.time
 import sysfiles
 import texts
 
 fn compositorSocket() String {
     "/run/singularity/wayland-0"
-}
-
-fn shortcutSocket() String {
-    "/run/singularity/shortcuts.sock"
 }
 
 fn selfPath() String {
@@ -32,125 +24,18 @@ fn runtimeOf(settings sysfiles.Settings) String {
     "/run/user/" + format.U32(linux.UserId())
 }
 
-fn prepend(&settings sysfiles.Settings, name String, entry String) void {
-    const current = settings.Get(name)
-    if current == "" {
-        settings.Set(name, entry)
-        return
+fn toolOutput(settings sysfiles.Settings, name String, arguments String) String {
+    const path = linux.FindProgram(name)
+    if path == "" return ""
+    var tool = linux.NewTool(path, name + "\0" + arguments)
+    tool.Environment = login.EnvironmentBlock(settings)
+    tool.Timeout = 3000
+    tool.Limit = 4096
+    const ended = linux.RunTool(tool) else {
+        return ""
     }
-    const parts = texts.Split(current, 58)
-    var index = 0
-    while index < parts.Len() {
-        if parts.At(index) == entry return
-        index += 1
-    }
-    settings.Set(name, entry + ":" + current)
-}
-
-fn milliseconds() i64 {
-    const now = i64.From(linux.MonotonicMicroseconds() / 1000) else {
-        return 0
-    }
-    now
-}
-
-fn wallStamp() String {
-    const stamp = time.Now().FormatUtc() else {
-        return "-"
-    }
-    stamp
-}
-
-fn appendLine(path String, line String) void {
-    const opened = linux.OpenToAppend(path) else {
-        return
-    }
-    discard linux.WriteAll(opened, bytes.FromText("[" + wallStamp() + "] " + line + "\n"))
-    linux.CloseDescriptor(opened)
-}
-
-fn ownedBy(process String, user u32) bool {
-    const lines = texts.Split(login.ReadWhole("/proc/" + process + "/status"), 10)
-    var index = 0
-    while index < lines.Len() {
-        const fields = texts.Fields(lines.At(index))
-        index += 1
-        if fields.Len() < 2 || fields.At(0) != "Uid:" continue
-        return fields.At(1) == format.U32(user)
-    }
-    false
-}
-
-fn ownProcesses(name String) texts.List {
-    var found = texts.NewList()
-    const user = linux.UserId()
-    const self = format.U32(linux.Process())
-    const entries = sysfiles.Children("/proc")
-    var index = 0
-    while index < entries.Len() {
-        const entry = entries.At(index)
-        index += 1
-        const first = texts.ByteAt(entry, 0)
-        if first < 48 || first > 57 || entry == self continue
-        const argv = texts.Split(sysfiles.FirstLine("/proc/" + entry + "/cmdline"), 0)
-        if argv.Len() == 0 || sysfiles.Base(argv.At(0)) != name continue
-        if !ownedBy(entry, user) continue
-        found.Append(text.Copy(entry))
-    }
-    found
-}
-
-fn signalOwn(name String, number i32) void {
-    const processes = ownProcesses(name)
-    var index = 0
-    while index < processes.Len() {
-        const process = parsePid(processes.At(index))
-        index += 1
-        if process > 0 {
-            discard linux.Signal(process, number)
-        }
-    }
-}
-
-fn parsePid(value String) i32 {
-    const parsed = texts.ParseUnsigned(texts.TrimSpace(value), 10, 31) else {
-        return -1
-    }
-    const process = i32.From(parsed) else {
-        return -1
-    }
-    process
-}
-
-fn groupOf(process String) String {
-    const stat = sysfiles.FirstLine("/proc/" + process + "/stat")
-    const size = text.ByteLen(stat)
-    var close = size
-    var at u64 = 0
-    while at < size {
-        if texts.ByteAt(stat, at) == 41 {
-            close = at
-        }
-        at += 1
-    }
-    if close >= size return ""
-    const fields = texts.Fields(texts.Slice(stat, close + 1, size))
-    if fields.Len() < 3 return ""
-    text.Copy(fields.At(2))
-}
-
-fn othersInGroup(group String) bool {
-    const self = format.U32(linux.Process())
-    const entries = sysfiles.Children("/proc")
-    var index = 0
-    while index < entries.Len() {
-        const entry = entries.At(index)
-        index += 1
-        const first = texts.ByteAt(entry, 0)
-        if first < 48 || first > 57 || entry == self continue
-        if groupOf(entry) == group return true
-    }
-    false
+    if ended.ExitCode != 0 || ended.TimedOut return ""
+    text.Copy(ended.Output)
 }
 
 fn runQuietly(settings sysfiles.Settings, name String, arguments String, limit u64) bool {
@@ -166,18 +51,105 @@ fn runQuietly(settings sysfiles.Settings, name String, arguments String, limit u
     ended.ExitCode == 0 && !ended.TimedOut
 }
 
-fn toolOutput(settings sysfiles.Settings, name String, arguments String) String {
-    const path = linux.FindProgram(name)
-    if path == "" return ""
-    var tool = linux.NewTool(path, name + "\0" + arguments)
-    tool.Environment = login.EnvironmentBlock(settings)
-    tool.Timeout = 3000
-    tool.Limit = 4096
-    const ended = linux.RunTool(tool) else {
-        return ""
+fn renderingMode(settings sysfiles.Settings) String {
+    const raw = toolOutput(settings, "gsettings", "get\0dev.sinty.desktop\0rendering-mode\0")
+    const quotes = texts.Replace(texts.Replace(texts.TrimSpace(raw), "'", ""), "\"", "")
+    text.Copy(quotes)
+}
+
+fn chosenRenderer(mode String) String {
+    if mode == "hardware" return "gl"
+    if mode == "software" return "cairo"
+    const cards = login.DrmCards()
+    var index = 0
+    while index < cards.Len() {
+        const driver = login.DriverOf("/sys/class/drm/" + cards.At(index) + "/device/uevent")
+        index += 1
+        // DEVICE-FIX(msm): Adreno runs GTK's GL renderer well; its Arm cores lag drawing with cairo
+        if text.StartsWith(driver, "msm") return "gl"
+        // DEVICE-FIX(mali): Mali-G710 on Panthor runs GL well; the phone's Arm cores lag with cairo
+        if driver == "panthor" return "gl"
     }
-    if ended.ExitCode != 0 || ended.TimedOut return ""
-    text.Copy(ended.Output)
+    "cairo"
+}
+
+fn sintySessionFile(settings sysfiles.Settings) String {
+    if !sysfiles.Exists("/run/sinty") return ""
+    const user = format.U32(linux.UserId())
+    var id = text.Copy(settings.Get("XDG_SESSION_ID"))
+    if id == "" {
+        id = text.Copy(user)
+    }
+    const path = "/run/sinty/session-" + id
+    var seat = text.Copy(settings.Get("XDG_SEAT"))
+    if seat == "" {
+        seat = "seat0"
+    }
+    var terminal = text.Copy(settings.Get("XDG_VTNR"))
+    if terminal == "" {
+        terminal = "1"
+    }
+    var kind = text.Copy(settings.Get("XDG_SESSION_TYPE"))
+    if kind == "" {
+        kind = "wayland"
+    }
+    const content = "uid=" + user + "\nseat=" + seat + "\nvt=" + terminal + "\nclass=user\ntype=" +
+        kind + "\ndisplay=wayland-0\n"
+    match sysfiles.WriteAtomic(path, content, 420) {
+        Ok: path
+        Err(reason): ""
+    }
+}
+
+fn guestCache(&settings sysfiles.Settings, runtime String) void {
+    if linux.UserId() != 61000 || runtime == "" return
+    const cache = runtime + "/cache"
+    discard sysfiles.MakeDirectories(cache)
+    discard linux.ChangeMode(cache, 448)
+    settings.Set("XDG_CACHE_HOME", cache)
+}
+
+fn sintyEnvironment(&settings sysfiles.Settings, log login.SessionLog) void {
+    const runtime = runtimeOf(settings)
+    settings.Set("XDG_CURRENT_DESKTOP", "Singularity:labwc:wlroots")
+    if sysfiles.Exists("/usr/bin/torchiod") {
+        settings.Set("CUPS_SERVER", runtime + "/torchio/cups.sock")
+    }
+    login.ApplyLocale(&settings, log)
+    login.SoftRenderBackstop(&settings, log)
+    if settings.Get("GSK_RENDERER") == "" {
+        settings.Set("GSK_RENDERER", chosenRenderer(renderingMode(settings)))
+    }
+    guestCache(&settings, runtime)
+}
+
+fn runDesktop() i32 {
+    var settings = login.ProcessEnvironment()
+    const runtime = runtimeOf(settings)
+    const log = login.NewSessionLog(runtime)
+    sintyEnvironment(&settings, log)
+    const sessionFile = sintySessionFile(settings)
+    log.Line("desktop: attaching the desktop session to the persistent compositor")
+    var program = linux.NewProgram(
+        "/usr/bin/singularity-session",
+        "singularity-session\0attach\0" + compositorSocket() + "\0"
+    )
+    program.Environment = login.EnvironmentBlock(settings)
+    program.Output = 1
+    program.Error = 2
+    const status = match superviseChild(program) {
+        Ok(value): value
+        Err(reason): {
+            log.Line("desktop: " + reason)
+            1
+        }
+    }
+    discard linux.RemovePath("/run/singularity/labwc-session/rc.xml")
+    discard linux.RemovePath("/run/singularity/labwc-session/menu.xml")
+    if sessionFile != "" {
+        discard linux.RemovePath(sessionFile)
+    }
+    status
 }
 
 fn startAside(settings sysfiles.Settings, path String, arguments String, log String) void {
@@ -206,736 +178,4 @@ fn startAside(settings sysfiles.Settings, path String, arguments String, log Str
         }
     }
     discard linux.WaitFor(middle)
-}
-
-fn runDesktop() i32 {
-    var settings = login.ProcessEnvironment()
-    const runtime = runtimeOf(settings)
-    prepend(&settings, "PATH", "/usr/bin")
-    prepend(&settings, "LD_LIBRARY_PATH", "/usr/lib")
-    settings.Set("SINGULARITY_BLUR_ENABLED", "1")
-    settings.Set("XDG_CURRENT_DESKTOP", "Singularity:labwc:wlroots")
-    settings.Set("GTK_USE_PORTAL", "1")
-    if sysfiles.Exists("/usr/bin/torchiod") {
-        settings.Set("CUPS_SERVER", runtime + "/torchio/cups.sock")
-    }
-    settings.Set("WAYLAND_DISPLAY", compositorSocket())
-    const log = login.NewSessionLog(runtime)
-    login.ApplyLocale(&settings, log)
-    login.SoftRenderBackstop(&settings, log)
-    const ticks = login.AwaitPath(compositorSocket(), 100)
-    if !sysfiles.Exists(compositorSocket()) {
-        log.Line(
-            "labwc-session: compositor socket " + compositorSocket() + " never appeared after " +
-            format.I32(ticks) + " ticks, aborting"
-        )
-        return 1
-    }
-    log.Line("labwc-session: connecting desktop shell to persistent compositor as client")
-    var program = linux.NewProgram(
-        linux.FindProgram("dbus-run-session"),
-        "dbus-run-session\0--\0" + selfPath() + "\0desktop-shell\0"
-    )
-    program.Environment = login.EnvironmentBlock(settings)
-    program.Output = 1
-    program.Error = 2
-    const status = match superviseChild(program) {
-        Ok(value): value
-        Err(reason): {
-            log.Line("labwc-session: " + reason)
-            1
-        }
-    }
-    const group = format.U32(linux.Process())
-    var waited = 0
-    while waited < 40 && othersInGroup(group) {
-        linux.Pause(100)
-        waited += 1
-    }
-    discard linux.RemovePath("/run/singularity/labwc-session/rc.xml")
-    discard linux.RemovePath("/run/singularity/labwc-session/menu.xml")
-    status
-}
-
-fn renderingMode(settings sysfiles.Settings) String {
-    const raw = toolOutput(settings, "gsettings", "get\0dev.sinty.desktop\0rendering-mode\0")
-    const quotes = texts.Replace(texts.Replace(texts.TrimSpace(raw), "'", ""), "\"", "")
-    text.Copy(quotes)
-}
-
-fn chosenRenderer(mode String) String {
-    if mode == "hardware" return "gl"
-    if mode == "software" return "cairo"
-    const cards = login.DrmCards()
-    var index = 0
-    while index < cards.Len() {
-        const driver = login.DriverOf("/sys/class/drm/" + cards.At(index) + "/device/uevent")
-        index += 1
-        // DEVICE-FIX(msm): Adreno runs GTK's GL renderer well; its Arm cores lag drawing with cairo
-        if text.StartsWith(driver, "msm") return "gl"
-        // DEVICE-FIX(mali): Mali-G710 on Panthor runs GL well; the phone's Arm cores lag with cairo
-        if driver == "panthor" return "gl"
-    }
-    "cairo"
-}
-
-fn renderNodePresent() bool {
-    const nodes = sysfiles.ChildrenWith("/dev/dri", "renderD")
-    nodes.Len() > 0
-}
-
-fn shellEnvironment(&settings sysfiles.Settings) void {
-    const home = text.Copy(settings.Get("HOME"))
-    prepend(&settings, "LD_LIBRARY_PATH", "/usr/lib")
-    prepend(&settings, "PATH", "/usr/bin")
-    if home != "" && sysfiles.Exists(home + "/bin") {
-        prepend(&settings, "PATH", home + "/bin")
-    }
-    if home != "" && sysfiles.Exists(home + "/.local/bin") {
-        prepend(&settings, "PATH", home + "/.local/bin")
-    }
-    settings.Set("GDK_BACKEND", "wayland")
-    if settings.Get("GSK_RENDERER") == "" {
-        settings.Set("GSK_RENDERER", chosenRenderer(renderingMode(settings)))
-    }
-    if settings.Get("LIBGL_ALWAYS_SOFTWARE") == "1" || !renderNodePresent() {
-        settings.Unset("MESA_LOADER_DRIVER_OVERRIDE")
-        settings.Set("LIBGL_ALWAYS_SOFTWARE", "1")
-        settings.Set("GALLIUM_DRIVER", "llvmpipe")
-        settings.Set("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
-    }
-    settings.Set("GTK_USE_PORTAL", "1")
-    settings.Set("QT_QPA_PLATFORMTHEME", "xdgdesktopportal")
-    settings.Set("XDG_CURRENT_DESKTOP", "Singularity")
-    var data = text.Copy(settings.Get("XDG_DATA_DIRS"))
-    if data == "" {
-        data = "/usr/local/share:/usr/share"
-    }
-    settings.Set(
-        "XDG_DATA_DIRS",
-        home + "/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/share:" +
-        data + ":/run/sxi/share"
-    )
-    var configs = text.Copy(settings.Get("XDG_CONFIG_DIRS"))
-    if configs == "" {
-        configs = "/etc/xdg"
-    }
-    settings.Set("XDG_CONFIG_DIRS", configs + ":/run/sxi/config")
-    settings.Set("GSETTINGS_SCHEMA_DIR", "/usr/share/glib-2.0/schemas")
-    prepend(&settings, "GI_TYPELIB_PATH", "/usr/lib/girepository-1.0")
-    const runtime = settings.Get("XDG_RUNTIME_DIR")
-    if linux.UserId() == 61000 && runtime != "" {
-        const cache = runtime + "/cache"
-        discard sysfiles.MakeDirectories(cache)
-        discard linux.ChangeMode(cache, 448)
-        settings.Set("XDG_CACHE_HOME", cache)
-    }
-}
-
-fn sintySessionFile(settings sysfiles.Settings) String {
-    if !sysfiles.Exists("/run/sinty") return ""
-    const user = format.U32(linux.UserId())
-    var id = text.Copy(settings.Get("XDG_SESSION_ID"))
-    if id == "" {
-        id = text.Copy(user)
-    }
-    const path = "/run/sinty/session-" + id
-    var seat = text.Copy(settings.Get("XDG_SEAT"))
-    if seat == "" {
-        seat = "seat0"
-    }
-    var terminal = text.Copy(settings.Get("XDG_VTNR"))
-    if terminal == "" {
-        terminal = "1"
-    }
-    var kind = text.Copy(settings.Get("XDG_SESSION_TYPE"))
-    if kind == "" {
-        kind = "wayland"
-    }
-    var display = text.Copy(settings.Get("WAYLAND_DISPLAY"))
-    if display == "" {
-        display = "wayland-0"
-    }
-    const content = "uid=" + user + "\nseat=" + seat + "\nvt=" + terminal + "\nclass=user\ntype=" +
-        kind + "\ndisplay=" + display + "\n"
-    match sysfiles.WriteAtomic(path, content, 420) {
-        Ok: path
-        Err(reason): ""
-    }
-}
-
-fn sessionBusPath(settings sysfiles.Settings) String {
-    const address = settings.Get("DBUS_SESSION_BUS_ADDRESS")
-    if !text.StartsWith(address, "unix:path=") return ""
-    const rest = texts.Slice(address, 10, text.ByteLen(address))
-    text.Copy(texts.Cut(rest, ",").Before)
-}
-
-fn linkBus(settings sysfiles.Settings, runtime String) void {
-    const bus = sessionBusPath(settings)
-    if bus == "" || runtime == "" return
-    discard linux.RemovePath(runtime + "/bus")
-    discard linux.SymbolicLink(bus, runtime + "/bus")
-}
-
-fn announceEnvironment(settings sysfiles.Settings) void {
-    const names = "DISPLAY\0WAYLAND_DISPLAY\0XDG_SESSION_TYPE\0XDG_CURRENT_DESKTOP\0" +
-        "XDG_RUNTIME_DIR\0DBUS_SESSION_BUS_ADDRESS\0GDK_BACKEND\0GSK_RENDERER\0" +
-        "LIBGL_ALWAYS_SOFTWARE\0GALLIUM_DRIVER\0WEBKIT_DISABLE_DMABUF_RENDERER\0" +
-        "GTK_USE_PORTAL\0QT_QPA_PLATFORMTHEME\0GSETTINGS_SCHEMA_DIR\0XDG_DATA_DIRS\0" +
-        "GI_TYPELIB_PATH\0PATH\0LD_LIBRARY_PATH\0"
-    discard runQuietly(settings, "dbus-update-activation-environment", "--systemd\0" + names, 3000)
-    var assigned = ""
-    const exported = texts.Fields(
-        "XDG_CURRENT_DESKTOP GTK_USE_PORTAL QT_QPA_PLATFORMTHEME XDG_DATA_DIRS GSETTINGS_SCHEMA_DIR"
-    )
-    var index = 0
-    while index < exported.Len() {
-        const name = exported.At(index)
-        index += 1
-        assigned = assigned + name + "=" + settings.Get(name) + "\0"
-    }
-    discard runQuietly(settings, "systemctl", "--user\0set-environment\0" + assigned, 3000)
-    discard runQuietly(settings, "systemctl", "--user\0start\0singularity-session.target\0", 3000)
-}
-
-fn startAudio(settings sysfiles.Settings) void {
-    const pipewire = linux.FindProgram("pipewire")
-    if pipewire != "" && ownProcesses("pipewire").Len() == 0 {
-        startAside(settings, pipewire, "pipewire\0", "")
-        linux.Pause(500)
-    }
-    const plumber = linux.FindProgram("wireplumber")
-    if plumber != "" && ownProcesses("wireplumber").Len() == 0 {
-        startAside(settings, plumber, "wireplumber\0", "")
-    }
-    const pulse = linux.FindProgram("pipewire-pulse")
-    if pulse != "" && ownProcesses("pipewire-pulse").Len() == 0 {
-        startAside(settings, pulse, "pipewire-pulse\0", "")
-    }
-}
-
-fn stateDirectory(settings sysfiles.Settings) String {
-    const state = settings.Get("XDG_STATE_HOME")
-    if state != "" return state + "/singularity"
-    settings.Get("HOME") + "/.local/state/singularity"
-}
-
-fn replacePrevious(pidFile String) void {
-    const previous = parsePid(sysfiles.FirstLine(pidFile))
-    if previous > 0 {
-        match linux.Signal(previous, 0) {
-            Ok: {
-                discard linux.Signal(previous, 15)
-                linux.Pause(500)
-                discard linux.Signal(previous, 9)
-            }
-            Err(error): {}
-        }
-    }
-    discard sysfiles.WriteAtomic(pidFile, format.U32(linux.Process()) + "\n", 420)
-}
-
-fn lastLines(path String, count i32) String {
-    const lines = texts.Split(login.ReadWhole(path), 10)
-    var start = lines.Len() - count - 1
-    if start < 0 {
-        start = 0
-    }
-    var kept = ""
-    var index = start
-    while index < lines.Len() {
-        kept = kept + lines.At(index)
-        index += 1
-        if index < lines.Len() {
-            kept = kept + "\n"
-        }
-    }
-    kept
-}
-
-fn mirrorCrash(code i32, lived i64, log String, state String) void {
-    if !sysfiles.Exists("/run/singularity") return
-    const content = "singularity-desktop exit=" + format.I32(code) + " after " + format.I64(lived) +
-        "s (" + wallStamp() + ")\n--- last 80 lines of desktop.log (wrapper stdout) ---\n" +
-        lastLines(log, 80) +
-        "--- last 80 lines of singularity-desktop.log (GTK/Vala trace) ---\n" +
-        lastLines(state + "/singularity-desktop.log", 80)
-    const path = "/run/singularity/last-crash.txt"
-    discard sysfiles.WriteAtomic(path, content, 420)
-    discard linux.ChangeMode(path, 420)
-}
-
-fn validAction(shortcut String) bool {
-    const size = text.ByteLen(shortcut)
-    if size == 0 || size > 128 return false
-    var at u64 = 0
-    while at < size {
-        const code = texts.ByteAt(shortcut, at)
-        at += 1
-        const letter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-        const digit = code >= 48 && code <= 57
-        const mark = code == 95 || code == 58 || code == 46 || code == 45
-        if !letter && !digit && !mark return false
-    }
-    true
-}
-
-task shellCall($socket String, $member String, $argument String) i32 {
-    const connecting = spawn dbus.Connect($socket)
-    const connected = $connecting.wait()
-    const connection = connected else {
-        return 2
-    }
-    var call = if member == "GetActive" {
-        dbus.NewMethodCall(
-            "org.freedesktop.ScreenSaver",
-            "/org/freedesktop/ScreenSaver",
-            "org.freedesktop.ScreenSaver",
-            "GetActive"
-        )
-    } else {
-        dbus.NewMethodCall(
-            "dev.sinty.desktop",
-            "/dev/sinty/desktop/Shortcuts",
-            "dev.sinty.desktop.Shortcuts",
-            "ExecuteAction"
-        )
-    }
-    if argument != "" {
-        const created = dbus.NewEncoder()
-        const encoder = match created {
-            None: {
-                return 2
-            }
-            Some(found): found
-        }
-        var body = encoder
-        body.String(argument)
-        discard call.SetArguments("s", $body)
-    }
-    const calling = spawn dbus.Call($connection, $call)
-    const outcome = $calling.wait()
-    const dbus.Outcome { Connection Value } = outcome
-    const reply = Value else {
-        return 2
-    }
-    if reply.IsReturn() return 0
-    1
-}
-
-fn callShell(socket String, member String, argument String) i32 {
-    const calling = spawn shellCall(text.Copy(socket), text.Copy(member), text.Copy(argument))
-    const status = $calling.wait()
-    status
-}
-
-fn listenForShortcuts() i32 {
-    const path = shortcutSocket()
-    if !sysfiles.Exists("/run/singularity") return -1
-    discard linux.RemovePath(path)
-    const listening = linux.ListenLocal(path) else {
-        return -1
-    }
-    const group = sysfiles.GroupID("singularity-session")
-    if group >= 0 {
-        discard linux.ChangeOwner(path, -1, group)
-    }
-    discard linux.ChangeMode(path, 432)
-    listening
-}
-
-fn relayShortcut(connection i32, bus String) void {
-    const handler = linux.Fork() else {
-        linux.CloseDescriptor(connection)
-        return
-    }
-    if handler != 0 {
-        linux.CloseDescriptor(connection)
-        return
-    }
-    const poller = linux.NewPoller() else {
-        linux.ExitNow(1)
-        return
-    }
-    discard poller.Watch(connection, 1)
-    const ready = poller.Wait(2000) else {
-        linux.ExitNow(1)
-        return
-    }
-    if ready.TimedOut {
-        linux.ExitNow(1)
-        return
-    }
-    const data = linux.ReadSome(connection, 256) else {
-        linux.ExitNow(1)
-        return
-    }
-    const raw = texts.Lossy(data)
-    const shortcut = texts.TrimSpace(texts.Split(raw, 10).At(0))
-    if bus == "" || !validAction(shortcut) {
-        linux.ExitNow(1)
-        return
-    }
-    discard callShell(bus, "ExecuteAction", shortcut)
-    linux.ExitNow(0)
-}
-
-fn startProbe(bus String) i32 {
-    const prober = linux.Fork() else {
-        return -1
-    }
-    if prober == 0 {
-        linux.ExitNow(callShell(bus, "GetActive", ""))
-    }
-    prober
-}
-
-fn startShell(settings sysfiles.Settings, log String) i32 {
-    var program = linux.NewProgram("/usr/bin/singularity-desktop", "singularity-desktop\0")
-    program.Environment = login.EnvironmentBlock(settings)
-    program.Input = -1
-    const sink = match linux.OpenToAppend(log) {
-        Ok(found): found
-        Err(error): -1
-    }
-    program.Output = sink
-    program.Error = sink
-    const started = match linux.Start(program) {
-        Ok(process): process
-        Err(error): -1
-    }
-    if sink >= 0 {
-        linux.CloseDescriptor(sink)
-    }
-    started
-}
-
-fn runDesktopShell() i32 {
-    var settings = login.ProcessEnvironment()
-    shellEnvironment(&settings)
-    const runtime = runtimeOf(settings)
-    const sessionFile = sintySessionFile(settings)
-    linkBus(settings, runtime)
-    announceEnvironment(settings)
-    startAudio(settings)
-    const state = stateDirectory(settings)
-    discard sysfiles.MakeDirectories(state)
-    discard runQuietly(settings, "xdg-user-dirs-update", "", 10000)
-    const log = state + "/desktop.log"
-    if sysfiles.Exists(log) {
-        discard linux.Rename(log, log + ".1")
-    }
-    const pidFile = runtime + "/singularity-desktop-session.pid"
-    replacePrevious(pidFile)
-    signalOwn("singularity-desktop", 15)
-    signalOwn("singularity-polkit-agent", 15)
-    signalOwn("ush-broker", 15)
-    linux.Pause(300)
-    startAside(
-        settings,
-        "/usr/bin/singularity-polkit-agent",
-        "singularity-polkit-agent\0",
-        state + "/polkit.log"
-    )
-    startAside(settings, "/usr/bin/ush-broker", "ush-broker\0", state + "/ush-broker.log")
-    const portal = "--user\0restart\0--no-block\0xdg-desktop-portal\0"
-    discard runQuietly(settings, "systemctl", portal, 3000)
-    discard linux.RemovePath(runtime + "/singularity-shell-ready")
-    if sysfiles.Exists(compositorSocket()) {
-        discard linux.RemovePath("/run/singularity/shell-ready")
-    }
-    if !sysfiles.Exists(compositorSocket()) {
-        const splash = "/usr/bin/singularity-splash"
-        startAside(settings, splash, "singularity-splash\0", state + "/splash.log")
-    }
-    const status = superviseShell(settings, log, state)
-    discard linux.RemovePath(pidFile)
-    if sessionFile != "" {
-        discard linux.RemovePath(sessionFile)
-    }
-    status
-}
-
-struct shellSupervisor {
-    settings sysfiles.Settings
-    log String
-    state String
-    bus String
-    sealed sealedlog.Writer
-    shortcuts i32
-    shell i32
-    started i64
-    restartAt i64
-    fails i32
-    software bool
-    probe i32
-    probeDeadline i64
-    nextProbe i64
-    misses i32
-    killAt i64
-
-    fn launch(&self, now i64) void {
-        self.shell = startShell(self.settings, self.log)
-        self.started = now
-        self.probe = -1
-        self.nextProbe = now + 60000
-        self.misses = 0
-        self.killAt = 0
-        if self.shell < 0 {
-            appendLine(self.log, "singularity-desktop could not start, retrying in 2s...")
-            self.restartAt = now + 2000
-        }
-    }
-
-    fn deadline(self) i64 {
-        if self.shell < 0 return self.restartAt
-        var chosen i64 = -1
-        if self.probe < 0 && self.bus != "" {
-            chosen = self.nextProbe
-        }
-        if self.probe > 0 {
-            chosen = self.probeDeadline
-        }
-        if self.killAt > 0 && (chosen < 0 || self.killAt < chosen) {
-            chosen = self.killAt
-        }
-        chosen
-    }
-
-    fn stop(&self) void {
-        if self.shell > 0 {
-            discard linux.Signal(self.shell, 15)
-        }
-        if self.probe > 0 {
-            discard linux.Signal(self.probe, 9)
-        }
-        closeShortcuts(self.shortcuts)
-    }
-
-    fn probeEnded(&self, ended linux.Ended) void {
-        self.probe = -1
-        self.nextProbe = milliseconds() + 30000
-        if ended.Code == 1 && ended.Signal == 0 {
-            self.misses += 1
-            return
-        }
-        self.misses = 0
-    }
-
-    fn softwareFallback(&self, now i64) void {
-        self.settings.Set("GSK_RENDERER", "cairo")
-        self.settings.Set("LIBGL_ALWAYS_SOFTWARE", "1")
-        self.settings.Set("GALLIUM_DRIVER", "llvmpipe")
-        self.software = true
-        self.fails = 0
-        appendLine(
-            self.log,
-            "singularity-desktop crashed fast under native GL; falling back to software " +
-            "render (cairo/llvmpipe)."
-        )
-        self.restartAt = now
-    }
-
-    fn shellEnded(&self, ended linux.Ended) i32 {
-        self.shell = -1
-        const now = milliseconds()
-        const code = exitStatus(ended)
-        const lived = (now - self.started) / 1000
-        self.settings.Set("SINGULARITY_SHELL_RESTARTED", "1")
-        if self.probe > 0 {
-            discard linux.Signal(self.probe, 9)
-        }
-        if code == 79 {
-            appendLine(self.log, "singularity-desktop reloading for a live update")
-            self.fails = 0
-            self.restartAt = now
-            return -1
-        }
-        if code == 0 {
-            appendLine(self.log, "singularity-desktop exited 0, waiting 5s...")
-            self.fails = 0
-            self.restartAt = now + 5000
-            return -1
-        }
-        discard self.sealed.LogValue("crash", counted(code))
-        self.fails = if lived < 3 { self.fails + 1 } else { 0 }
-        mirrorCrash(code, lived, self.log, self.state)
-        if lived < 3 && !self.software && self.fails >= 2 {
-            self.softwareFallback(now)
-            return -1
-        }
-        if self.fails >= 5 {
-            appendLine(
-                self.log,
-                "singularity-desktop failed fast " + format.I32(self.fails) +
-                " times (compositor gone?), ending the session instead of looping."
-            )
-            discard self.sealed.LogValue("fail", counted(self.fails))
-            return 1
-        }
-        appendLine(
-            self.log,
-            "singularity-desktop exited " + format.I32(code) + " after " + format.I64(lived) +
-            "s, restarting in 2s..."
-        )
-        self.restartAt = now + 2000
-        - 1
-    }
-
-    fn reap(&self) i32 {
-        while true {
-            const ended = linux.Reap() else {
-                return -1
-            }
-            if ended.Process <= 0 return -1
-            if ended.Process == self.probe {
-                self.probeEnded(ended)
-                continue
-            }
-            if ended.Process != self.shell continue
-            const outcome = self.shellEnded(ended)
-            if outcome >= 0 return outcome
-        }
-        - 1
-    }
-
-    fn watch(&self) void {
-        if self.shell <= 0 return
-        const now = milliseconds()
-        if self.killAt > 0 && now >= self.killAt {
-            discard linux.Signal(self.shell, 9)
-            self.killAt = 0
-            return
-        }
-        if self.probe > 0 && now >= self.probeDeadline {
-            discard linux.Signal(self.probe, 9)
-            return
-        }
-        if self.misses >= 3 && self.killAt == 0 {
-            appendLine(
-                self.log,
-                "singularity-desktop stopped answering on D-Bus, aborting it for a core dump"
-            )
-            discard linux.Signal(self.shell, 6)
-            self.killAt = now + 10000
-            self.misses = 0
-            return
-        }
-        if self.probe >= 0 || self.killAt != 0 || self.bus == "" || now < self.nextProbe return
-        self.probe = startProbe(self.bus)
-        self.probeDeadline = now + 10000
-        if self.probe < 0 {
-            self.nextProbe = now + 30000
-        }
-    }
-}
-
-fn terminating(signals i32) bool {
-    while true {
-        const arrived = linux.NextSignal(signals) else {
-            return false
-        }
-        if arrived.Number == 0 return false
-        if arrived.Number != 17 return true
-    }
-    false
-}
-
-fn waitFor(deadline i64) i64 {
-    if deadline < 0 return -1
-    const left = deadline - milliseconds()
-    if left < 0 return 0
-    left
-}
-
-fn superviseShell(settings sysfiles.Settings, log String, state String) i32 {
-    const signals = linux.WatchSignals("1 2 15 17") else {
-        return 1
-    }
-    const poller = linux.NewPoller() else {
-        return 1
-    }
-    discard poller.Watch(signals, 1)
-    var supervisor = shellSupervisor {
-        settings = copiedSettings(settings)
-        log = text.Copy(log)
-        state = text.Copy(state)
-        bus = sessionBusPath(settings)
-        sealed = sealedlog.Open("session")
-        shortcuts = listenForShortcuts()
-        shell = -1
-        started = 0
-        restartAt = 0
-        fails = 0
-        software = false
-        probe = -1
-        probeDeadline = 0
-        nextProbe = 0
-        misses = 0
-        killAt = 0
-    }
-    discard supervisor.sealed.Log("start")
-    if supervisor.shortcuts >= 0 {
-        discard poller.Watch(supervisor.shortcuts, 2)
-    }
-    while true {
-        if supervisor.shell < 0 && milliseconds() >= supervisor.restartAt {
-            supervisor.launch(milliseconds())
-        }
-        const ready = poller.Wait(waitFor(supervisor.deadline())) else {
-            return 1
-        }
-        if !ready.TimedOut && ready.Token == 2 {
-            match linux.Accept(supervisor.shortcuts) {
-                Ok(accepted): relayShortcut(accepted.Descriptor, supervisor.bus)
-                Err(error): {}
-            }
-        }
-        if terminating(signals) {
-            supervisor.stop()
-            return 143
-        }
-        const outcome = supervisor.reap()
-        if outcome >= 0 {
-            closeShortcuts(supervisor.shortcuts)
-            return outcome
-        }
-        supervisor.watch()
-    }
-    1
-}
-
-fn closeShortcuts(listening i32) void {
-    if listening < 0 return
-    linux.CloseDescriptor(listening)
-    discard linux.RemovePath(shortcutSocket())
-}
-
-fn sendShortcut(shortcut String) i32 {
-    if !validAction(shortcut) return 2
-    const connected = linux.ConnectLocal(shortcutSocket(), 1000) else {
-        return 0
-    }
-    discard linux.WriteAll(connected, bytes.FromText(shortcut + "\n"))
-    linux.CloseDescriptor(connected)
-    0
-}
-
-fn counted(value i32) u64 {
-    const converted = u64.From(value) else {
-        return 0
-    }
-    converted
-}
-
-fn copiedSettings(settings sysfiles.Settings) sysfiles.Settings {
-    var copy = sysfiles.NoSettings()
-    var index = 0
-    while index < settings.Len() {
-        const name = settings.NameAt(index)
-        index += 1
-        copy.Set(name, settings.Get(name))
-    }
-    copy
 }
