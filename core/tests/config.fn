@@ -113,3 +113,28 @@ test "a missing image configuration leaves the installed one as it is" {
     discard linux.RemovePath(path)
 }
 
+
+test "a greeter that reached its compositor counts as a login on screen" {
+    const run = testdata() + "/run-greeter"
+    discard sysfiles.MakeDirectories(run + "/singularity")
+    expect(!LoginShown(run))
+    sysfiles.WriteAtomic(run + "/singularity/greeter-ready", "", 420) else {
+        fail("the marker cannot be written")
+        return
+    }
+    expect(LoginShown(run))
+    expect(AwaitLogin(run, 1))
+    discard linux.RemovePath(run + "/singularity/greeter-ready")
+}
+
+test "an open session counts as a login on screen" {
+    const run = testdata() + "/run-session"
+    discard sysfiles.MakeDirectories(run + "/sinty")
+    expect(!AwaitLogin(run, 2))
+    sysfiles.WriteAtomic(run + "/sinty/session-3", "", 420) else {
+        fail("the session cannot be written")
+        return
+    }
+    expect(LoginShown(run))
+    discard linux.RemovePath(run + "/sinty/session-3")
+}

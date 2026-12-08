@@ -1,0 +1,9 @@
+package sinty.login.ready
+
+import sinty.login
+
+fn main(arguments [String]) i32 {
+    discard arguments
+    if login.AwaitLogin("/run", 900) return 0
+    1
+}

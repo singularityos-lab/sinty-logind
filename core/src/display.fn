@@ -399,3 +399,21 @@ fn AwaitPath(path String, ticks i32) i32 {
     }
     waited
 }
+
+// Reports whether someone can log in or already has: the greeter reached
+// its compositor, or a session is open, under `run`.
+fn LoginShown(run String) bool {
+    if sysfiles.Exists(run + "/singularity/greeter-ready") return true
+    sysfiles.ChildrenWith(run + "/sinty", "session-").Len() > 0
+}
+
+// Waits up to `ticks` tenths of a second for LoginShown under `run`.
+fn AwaitLogin(run String, ticks i32) bool {
+    var waited = 0
+    while waited < ticks {
+        if LoginShown(run) return true
+        linux.Pause(100)
+        waited += 1
+    }
+    LoginShown(run)
+}

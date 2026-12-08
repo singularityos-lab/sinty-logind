@@ -1,0 +1,6 @@
+format foundation.package/v1
+name sinty.login.ready
+version 1.0.0
+sdk ^1.1.0
+source src
+dependency sinty.login 1.0.0 path ../core
