@@ -1,9 +1,19 @@
 package sinty.login.ready
 
 import sinty.login
+import std.io
 
 fn main(arguments [String]) i32 {
     discard arguments
+    const program = login.DesktopProgram()
+    if !login.Runnable(program) {
+        discard io.WriteStderrText(
+            "sinty-login-ready: " + program + " cannot run, no login can " +
+            "reach the desktop\n"
+        )
+        return 1
+    }
     if login.AwaitLogin("/run", 900) return 0
+    discard io.WriteStderrText("sinty-login-ready: the greeter never appeared\n")
     1
 }

@@ -400,6 +400,20 @@ fn AwaitPath(path String, ticks i32) i32 {
     waited
 }
 
+// The program a desktop login runs. Without it the PIN is accepted and the
+// greeter comes straight back.
+fn DesktopProgram() String {
+    "/usr/bin/singularity-session"
+}
+
+// Reports whether `path` leads to an executable regular file.
+fn Runnable(path String) bool {
+    const found = linux.Status(path) else {
+        return false
+    }
+    found.IsRegular() && found.IsExecutable()
+}
+
 // Reports whether someone can log in or already has: the greeter reached
 // its compositor, or a session is open, under `run`.
 fn LoginShown(run String) bool {

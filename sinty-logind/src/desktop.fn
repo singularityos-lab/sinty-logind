@@ -131,7 +131,7 @@ fn runDesktop() i32 {
     const sessionFile = sintySessionFile(settings)
     log.Line("desktop: attaching the desktop session to the persistent compositor")
     var program = linux.NewProgram(
-        "/usr/bin/singularity-session",
+        login.DesktopProgram(),
         "singularity-session\0attach\0" + compositorSocket() + "\0"
     )
     program.Environment = login.EnvironmentBlock(settings)
