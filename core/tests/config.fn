@@ -99,6 +99,42 @@ test "the live image keeps the installer as its first session" {
     expect(settled.InitialUser == "root")
 }
 
+test "an installed first boot session is kept over the installer of the live image" {
+    const live = ParseConfig(
+        "[default_session]\ncommand = \"greeter\"\n\n" +
+        "[initial_session]\ncommand = \"install-session\"\nuser = \"root\"\n"
+    )
+    const installed = ParseConfig(
+        "[default_session]\ncommand = \"greeter\"\n\n" +
+        "[initial_session]\ncommand = \"oobe-session\"\nuser = \"root\"\n"
+    )
+    const settled = SettleConfig(live, installed)
+    expect(settled.HasInitial)
+    expect(settled.InitialCommand == "oobe-session")
+    expect(settled.InitialUser == "root")
+}
+
+test "an installed first session whose program is gone follows the image" {
+    const image = testdata() + "/settled-image.toml"
+    const kept = testdata() + "/settled-kept.toml"
+    sysfiles.WriteAtomic(image, "[default_session]\ncommand = \"greeter\"\n\n" +
+        "[initial_session]\ncommand = \"/bin/sh\"\nuser = \"root\"\n", 420) else {
+        fail("the image configuration cannot be written")
+        return
+    }
+    sysfiles.WriteAtomic(kept, "[default_session]\ncommand = \"greeter\"\n\n" +
+        "[initial_session]\ncommand = \"/no/such/session\"\nuser = \"root\"\n", 420) else {
+        fail("the installed configuration cannot be written")
+        return
+    }
+    match LoadSettledConfig(kept, image) {
+        Ok(found): expect(found.InitialCommand == "/bin/sh")
+        Err(reason): fail(reason)
+    }
+    discard linux.RemovePath(image)
+    discard linux.RemovePath(kept)
+}
+
 test "a missing image configuration leaves the installed one as it is" {
     const path = testdata() + "/settled-greetd.toml"
     sysfiles.WriteAtomic(path, "[default_session]\ncommand = \"only\"\n", 420) else {

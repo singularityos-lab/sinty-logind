@@ -281,12 +281,18 @@ fn SettleConfig(image Config, kept Config) Config {
     if !kept.HasInitial return out
     if kept.InitialCommand == kept.DefaultCommand {
         out.InitialCommand = text.Copy(image.DefaultCommand)
-        return out
-    }
-    if image.HasInitial {
-        out.InitialCommand = text.Copy(image.InitialCommand)
     }
     out
+}
+
+// Tells whether the program a command starts is installed.
+fn commandShipped(command String) bool {
+    const words = texts.Fields(command)
+    if words.Len() == 0 return false
+    const program = words.At(0)
+    if !text.StartsWith(program, "/") return linux.FindProgram(program) != ""
+    const found = fs.Exists(program) else { return false }
+    found
 }
 
 // Reads the installed configuration and settles it against the one of
@@ -299,5 +305,10 @@ fn LoadSettledConfig(path String, imagePath String) Result<Config, String> {
         return .Ok(kept)
     }
     if image.DefaultCommand == "" return .Ok(kept)
-    .Ok(SettleConfig(image, kept))
+    var settled = SettleConfig(image, kept)
+    if settled.HasInitial && image.HasInitial &&
+        !commandShipped(settled.InitialCommand) {
+        settled.InitialCommand = text.Copy(image.InitialCommand)
+    }
+    .Ok(settled)
 }
