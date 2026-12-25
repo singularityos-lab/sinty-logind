@@ -602,7 +602,8 @@ struct Sessions {
     // theirs, otherwise the one that started first. Nothing when there
     // is none.
     fn ForUser(&self, uid u32) String {
-        const active = self.Facts(self.Active)
+        const shown = text.Copy(self.Active)
+        const active = self.Facts(shown)
         if active.Found && active.UID == uid && active.Class == "user" return text.Copy(active.ID)
         var found = ""
         var earliest u64 = 0
@@ -651,7 +652,8 @@ struct Sessions {
     // its state when another comes up: the terminal decides it.
     fn Activate(&self, id String) ActiveChange {
         if self.Active == id return ActiveChange { Changed = false Previous = "" Next = "" }
-        const previous = self.Facts(self.Active)
+        const shown = text.Copy(self.Active)
+        const previous = self.Facts(shown)
         const next = self.Facts(id)
         self.Active = text.Copy(id)
         var left = ""

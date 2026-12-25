@@ -220,7 +220,7 @@ methods Service {
         }
         const kind = self.objectAt(call.Path)
         if kind == "accounts" {
-            self.accounts.Call(&self.bus, call)
+            self.accountsCall(call)
             return
         }
         if resolved.Lists() {

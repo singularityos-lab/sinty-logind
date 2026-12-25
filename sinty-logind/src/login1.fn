@@ -130,7 +130,8 @@ methods Service {
     }
 
     fn activeReference(&self) busservice.Shape {
-        const facts = self.table.Facts(self.table.Active)
+        const active = text.Copy(self.table.Active)
+        const facts = self.table.Facts(active)
         if !facts.Found return reference("", "/")
         reference(facts.ID, login.SessionPath(facts.ID))
     }

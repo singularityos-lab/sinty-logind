@@ -11,7 +11,8 @@ struct accountsHost {
     served bool
     following bool
     watched i32
-    daemon own accounts.Service
+    // Holds the service; it is taken out while it works on the bus.
+    daemon Option<own accounts.Service>
 }
 
 fn noAccounts() own accountsHost {
@@ -19,7 +20,7 @@ fn noAccounts() own accountsHost {
         served = false
         following = false
         watched = -1
-        daemon = accounts.NewService("/", "")
+        daemon = .None
     }
 }
 
@@ -35,39 +36,86 @@ fn sooner(first i64, second i64) i64 {
     second
 }
 
+fn daemonExports(held Option<own accounts.Service>, path String) bool {
+    match held {
+        Some(daemon): daemon.Exports(path)
+        None: false
+    }
+}
+
+fn daemonPaths(held Option<own accounts.Service>) texts.List {
+    match held {
+        Some(daemon): daemon.Paths()
+        None: texts.NewList()
+    }
+}
+
+fn daemonDeadline(held Option<own accounts.Service>) i64 {
+    match held {
+        Some(daemon): daemon.Deadline()
+        None: -1
+    }
+}
+
+fn daemonDescriptor(held Option<own accounts.Service>) i32 {
+    match held {
+        Some(daemon): daemon.Descriptor()
+        None: -1
+    }
+}
+
 methods accountsHost {
     // Reports whether an object of the accounts service lives at a path.
     fn Exports(self, path String) bool {
-        self.served && self.daemon.Exports(path)
+        self.served && daemonExports(self.daemon, path)
     }
 
     // Lists the paths of the objects of the accounts service.
     fn Paths(self) texts.List {
         if !self.served return texts.NewList()
-        self.daemon.Paths()
-    }
-
-    // Answers a call to an object of the accounts service.
-    fn Call(&self, &bus busservice.Bus, call dbus.Message) void {
-        self.daemon.Handle(&bus, call)
+        daemonPaths(self.daemon)
     }
 
     // Returns how long the loop may wait for the account files.
     fn Deadline(self) i64 {
         if !self.following return -1
-        self.daemon.Deadline()
+        daemonDeadline(self.daemon)
+    }
+
+    // Returns the descriptor the account files are followed through.
+    fn Descriptor(self) i32 {
+        daemonDescriptor(self.daemon)
     }
 }
 
 methods Service {
+    // Answers a call to an object of the accounts service.
+    fn accountsCall(&self, call dbus.Message) void {
+        self.withAccounts(fn(&daemon accounts.Service, &bus busservice.Bus) void capture(call) { daemon.Handle(&bus, call) })
+    }
+
+    // Lets the accounts service work on the bus the daemon holds.
+    fn withAccounts(&self, work fn(&accounts.Service, &busservice.Bus) void) void {
+        const held = replace self.accounts.daemon with .None
+        match $held {
+            None: {}
+            Some(found): {
+                var daemon = found
+                work(&daemon, &self.bus)
+                self.accounts.daemon = .Some($daemon)
+            }
+        }
+    }
+
     // Serves the accounts service with the interface files of a
     // directory. When another process owns its name, the objects stay
     // on this connection and the account files are not followed, as the
     // reference does.
     fn serveAccounts(&self, interfaces String) void {
-        self.accounts.daemon = accounts.NewService("/", interfaces)
+        var daemon = accounts.NewService("/", interfaces)
+        daemon.Start(&self.bus)
+        self.accounts.daemon = .Some($daemon)
         self.accounts.served = true
-        self.accounts.daemon.Start(&self.bus)
         const asked = self.bus.RequestName(accounts.BusName(), dbus.DoNotQueue())
         const primary = match asked {
             Ok(reply): match reply {
@@ -82,7 +130,7 @@ methods Service {
             return
         }
         self.accounts.following = true
-        self.accounts.daemon.Follow(&self.bus)
+        self.withAccounts(fn(&daemon accounts.Service, &bus busservice.Bus) void { daemon.Follow(&bus) })
         note("serving org.freedesktop.Accounts")
     }
 
@@ -90,7 +138,7 @@ methods Service {
     // followed through, which changes as they come and go.
     fn rewatchAccounts(&self) void {
         if !self.accounts.following return
-        const descriptor = self.accounts.daemon.Descriptor()
+        const descriptor = self.accounts.Descriptor()
         if self.accounts.watched == descriptor return
         if self.accounts.watched >= 0 {
             self.bus.Forget(self.accounts.watched)
@@ -104,19 +152,19 @@ methods Service {
 
     // Takes a change of the account files.
     fn accountsReadable(&self) void {
-        self.accounts.daemon.Readable(&self.bus)
+        self.withAccounts(fn(&daemon accounts.Service, &bus busservice.Bus) void { daemon.Readable(&bus) })
     }
 
     // Retries what the account files waited for.
     fn accountsDue(&self) void {
         if !self.accounts.following return
-        self.accounts.daemon.Due(&self.bus)
+        self.withAccounts(fn(&daemon accounts.Service, &bus busservice.Bus) void { daemon.Due(&bus) })
     }
 
     // Hands a reply to the accounts service, which waits for polkit.
     fn accountsReply(&self, reply dbus.Message) void {
         if !self.accounts.served return
         // A reply no held call waits for is dropped.
-        discard self.accounts.daemon.Returned(&self.bus, reply)
+        self.withAccounts(fn(&daemon accounts.Service, &bus busservice.Bus) void capture(reply) { discard daemon.Returned(&bus, reply) })
     }
 }
