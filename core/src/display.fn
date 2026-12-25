@@ -304,6 +304,7 @@ fn addDevice(&devices texts.List, card String) void {
 
 fn DrmDevices(&settings sysfiles.Settings, log SessionLog) void {
     const boot = bootDisplayDevice()
+    const software = settings.Get("WLR_RENDERER") == "pixman"
     var waited = 0
     var looking = true
     while looking && waited < 150 {
@@ -312,6 +313,10 @@ fn DrmDevices(&settings sysfiles.Settings, log SessionLog) void {
             continue
         }
         if boot == "" && displayReady() {
+            looking = false
+            continue
+        }
+        if software && DrmCards().Len() > 0 {
             looking = false
             continue
         }
