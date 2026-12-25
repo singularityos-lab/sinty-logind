@@ -189,14 +189,7 @@ methods Service {
             return
         }
         if item.kind == "release" {
-            const parts = texts.Split(item.value, 10)
-            const group = login.SessionGroup {
-                Path = text.Copy(parts.At(0))
-                Slice = text.Copy(parts.At(1))
-                Made = true
-                Reason = ""
-            }
-            group.Release()
+            self.releaseGroup(item.value)
             return
         }
         if item.kind == "scan" {

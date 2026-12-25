@@ -3,6 +3,7 @@ package sinty.login
 import linux
 import std.format
 import std.fs
+import std.parse
 import std.text
 import sysfiles
 import texts
@@ -85,6 +86,76 @@ test "the control group of a session is made as the reference makes it" {
         discard sysfiles.WriteAtomic(stage, out, 420)
     }
     expect(out == expected)
+}
+
+fn startIn(directory String, line String) i32 {
+    const opened = linux.OpenDirectory(directory) else {
+        return -1
+    }
+    var program = linux.NewProgram("/bin/sh", texts.Join(shellLine(line), "\0"))
+    program.Cgroup = opened
+    program.NewSession = true
+    const started = linux.Start(program)
+    linux.CloseDescriptor(opened)
+    match started {
+        Ok(process): process
+        Err(_): -1
+    }
+}
+
+fn shellLine(line String) texts.List {
+    var out = texts.NewList()
+    out.Append("sh")
+    out.Append("-c")
+    out.Append(text.Copy(line))
+    out
+}
+
+fn emptied(group SessionGroup, children texts.List) bool {
+    var tries = 0
+    while tries < 50 {
+        var index = 0
+        while index < children.Len() {
+            const child = parse.I32(children.At(index)) else { return false }
+            index += 1
+            discard linux.Collect(child)
+        }
+        if group.Processes().Len() == 0 return true
+        linux.Pause(20)
+        tries += 1
+    }
+    false
+}
+
+test "the applications of a session end with it" {
+    // A directory of the unified hierarchy the test may write to.
+    const root = configured("LOGIN_CGROUP")
+    if root == "" return
+    const owner = linux.Owner(root) else {
+        fail("the group is missing")
+        return
+    }
+    const made = PrepareGroup(root, owner.User, owner.Group, "9")
+    expect(made.Made)
+    const app = made.Slice + "/app-one"
+    expect(MakeDirectory(app, 493) == 0 && MakeDirectory(app + "/inner", 493) == 0)
+    const other = made.Slice + "/session-10.scope"
+    expect(MakeDirectory(other, 493) == 0)
+    var children = texts.NewList()
+    children.Append(format.I32(startIn(made.Path, "exec sleep 60")))
+    children.Append(format.I32(startIn(app, "exec sleep 60")))
+    children.Append(format.I32(startIn(app + "/inner", "trap '' TERM; while :; do sleep 1; done")))
+    const kept = startIn(other, "exec sleep 60")
+    linux.Pause(200)
+    expect(made.Processes().Len() >= 3)
+    made.Terminate()
+    expect(!emptied(made, children))
+    made.Kill()
+    expect(emptied(made, children))
+    made.Release()
+    expect(sysfiles.Directories(made.Slice).Len() == 1)
+    expect(sysfiles.Trimmed(other + "/cgroup.procs") == format.I32(kept))
+    discard linux.Signal(kept, 9)
 }
 
 test "users are found with their groups, home and shell" {

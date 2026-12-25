@@ -87,6 +87,9 @@ struct Service {
     idle bool
     sleeping bool
     jobs own collections.Queue<job>
+    // Holds the groups of the session that ended, until its applications
+    // are gone.
+    closing login.SessionGroup
     children own collections.Queue<child>
     // Holds the descriptor of the signals that tell a child ended.
     childSignals i32
@@ -178,6 +181,7 @@ fn newService(
         idle = false
         sleeping = false
         jobs = collections.NewQueue<job>()
+        closing = login.NoGroup()
         children = collections.NewQueue<child>()
         childSignals = childSignals
         seat = login.NewSeatServer()

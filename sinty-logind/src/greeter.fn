@@ -451,6 +451,7 @@ methods Service {
         program.User = account.UID
         program.Group = account.GID
         program.Groups = text.Copy(account.Groups)
+        self.finishClosing()
         const group = login.PrepareGroup("/sys/fs/cgroup", account.UID, account.GID, id)
         var directory = -1
         if !group.Made {
@@ -508,13 +509,50 @@ methods Service {
         }
         killGroup(process, 15)
         if made {
-            self.later(5000000, "release", scope + "\n" + slice)
+            self.closing = login.SessionGroup {
+                Path = scope
+                Slice = slice
+                Made = true
+                Reason = ""
+            }
+            self.closing.Terminate()
+            const last = linux.MonotonicMicroseconds() + sessionGrace()
+            self.later(releaseStep(), "release", format.U64(last))
         }
         closeTransaction(&transaction)
         if !ended.Clean() {
             note(label + ": " + ended.Text())
         }
         self.loopGreeter()
+    }
+
+    // Removes the groups of the session that ended once its applications
+    // are gone, and ends the ones that take longer than `last`.
+    fn releaseGroup(&self, last String) void {
+        if !self.closing.Made return
+        if self.closing.Processes().Len() > 0 {
+            if linux.MonotonicMicroseconds() >= u64Of(last) {
+                self.closing.Kill()
+            }
+            self.later(releaseStep(), "release", last)
+            return
+        }
+        self.closing.Release()
+        self.closing = login.NoGroup()
+    }
+
+    // Ends what is left of the last session before the next one starts, as
+    // both use the groups of the same user.
+    fn finishClosing(&self) void {
+        if !self.closing.Made return
+        self.closing.Kill()
+        var tries = 0
+        while tries < 50 && self.closing.Processes().Len() > 0 {
+            linux.Pause(20)
+            tries += 1
+        }
+        self.closing.Release()
+        self.closing = login.NoGroup()
     }
 
     fn greeterEnded(&self, id String, ended linux.Ended) void {
@@ -887,4 +925,16 @@ fn closeTransaction(&transaction login.Transaction) void {
     // Credentials that cannot be deleted go with the transaction.
     discard transaction.Delete()
     transaction.End()
+}
+
+// Returns how long, in microseconds, the applications of a session that
+// ended have to close by themselves.
+fn sessionGrace() u64 {
+    5000000
+}
+
+// Returns how often, in microseconds, the groups of a session that ended
+// are looked at.
+fn releaseStep() u64 {
+    200000
 }

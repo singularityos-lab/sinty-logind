@@ -2,6 +2,7 @@ package sinty.login
 
 import linux
 import std.format
+import std.parse
 import std.text
 import sysfiles
 import texts
@@ -42,20 +43,86 @@ struct SessionGroup {
         }
     }
 
-    // Removes the groups of the session, once nothing runs in them.
-    fn Release(self) void {
-        // A group that still holds a process stays; the kernel keeps it.
-        discard linux.RemoveEmptyDirectory(self.Path)
+    // Returns every group the session filled, the innermost ones first.
+    fn groups(self) texts.List {
+        var out = texts.NewList()
+        gather(self.Path, &out)
         const apps = self.apps()
         var index = 0
         while index < apps.Len() {
-            // The same goes for each application.
-            discard linux.RemoveEmptyDirectory(apps.At(index))
+            gather(apps.At(index), &out)
+            index += 1
+        }
+        out
+    }
+
+    // Returns the processes of the session and of the applications
+    // started from it.
+    fn Processes(self) texts.List {
+        var out = texts.NewList()
+        const groups = self.groups()
+        var index = 0
+        while index < groups.Len() {
+            const held = texts.Fields(sysfiles.Trimmed(groups.At(index) + "/cgroup.procs"))
+            index += 1
+            var at = 0
+            while at < held.Len() {
+                out.Append(text.Copy(held.At(at)))
+                at += 1
+            }
+        }
+        out
+    }
+
+    // Asks every process of the session to end.
+    fn Terminate(self) void {
+        const processes = self.Processes()
+        var index = 0
+        while index < processes.Len() {
+            const process = parse.I32(processes.At(index))
+            index += 1
+            match process {
+                // A process that went away needs no signal.
+                Ok(number): { discard linux.Signal(number, 15) }
+                Err(_): {}
+            }
+        }
+    }
+
+    // Ends at once whatever still runs in the groups of the session.
+    fn Kill(self) void {
+        const groups = self.groups()
+        var index = 0
+        while index < groups.Len() {
+            // A group that went away holds nothing to end.
+            discard sysfiles.Put(groups.At(index) + "/cgroup.kill", "1")
+            index += 1
+        }
+    }
+
+    // Removes the groups of the session, once nothing runs in them.
+    fn Release(self) void {
+        const groups = self.groups()
+        var index = 0
+        while index < groups.Len() {
+            // A group that still holds a process stays; the kernel keeps it.
+            discard linux.RemoveEmptyDirectory(groups.At(index))
             index += 1
         }
         // And for the slice of the user.
         discard linux.RemoveEmptyDirectory(self.Slice)
     }
+}
+
+// Appends the groups below a directory and then the directory itself.
+fn gather(directory String, &out texts.List) void {
+    const below = sysfiles.Directories(directory)
+    var index = 0
+    while index < below.Len() {
+        gather(directory + "/" + below.At(index), &out)
+        index += 1
+    }
+    out.Append(text.Copy(directory))
 }
 
 // Returns a group that was never made, to stand where none is.
