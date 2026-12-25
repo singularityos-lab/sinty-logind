@@ -160,6 +160,10 @@ fn loginScreenConfig(locked String, log login.SessionLog) String {
     merged
 }
 
+// The accessibility options of the login screen, written by the greeter in its
+// home and read by the compositor.
+fn loginAccessFile() String { "/var/lib/greetd/access.xml" }
+
 fn prepareSessionDirectory(&settings sysfiles.Settings) void {
     const directory = "/run/singularity/labwc-session"
     if !sysfiles.MakeDirectories(directory) return
@@ -183,6 +187,7 @@ fn prepareSessionDirectory(&settings sysfiles.Settings) void {
     }
     settings.Set("LABWC_SESSION_RC", directory + "/rc.xml")
     settings.Set("LABWC_SESSION_MENU", directory + "/menu.xml")
+    settings.Set("LABWC_ACCESS_RC", loginAccessFile())
 }
 
 fn exitStatus(ended linux.Ended) i32 {
@@ -320,6 +325,7 @@ fn runGreeterClient() i32 {
     settings.Set("HOME", home)
     settings.Set("XDG_CACHE_HOME", home + "/.cache")
     settings.Set("XDG_CONFIG_HOME", home + "/.config")
+    settings.Set("LABWC_ACCESS_RC", loginAccessFile())
     discard sysfiles.MakeDirectories(home + "/.cache")
     discard sysfiles.MakeDirectories(home + "/.config")
     const log = login.NewSessionLog(runtime)
