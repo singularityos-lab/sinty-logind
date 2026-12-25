@@ -79,7 +79,7 @@ fn superviseWith(settings sysfiles.Settings, path String, arguments String, erro
 
 fn compositorOnBus(settings sysfiles.Settings, command String, log login.SessionLog) i32 {
     const errors = runtimeOf(settings) + "/labwc.log"
-    const labwc = linux.FindProgram("labwc")
+    const labwc = linux.FindProgram("sinty-compositor")
     const ownBus = settings.Get("DBUS_SESSION_BUS_ADDRESS") == "" &&
         settings.Get("GDM_SESSION_DBUS_ADDRESS") == ""
     const runner = linux.FindProgram("dbus-run-session")
@@ -235,7 +235,7 @@ fn installCompositor(settings sysfiles.Settings, runtime String, command String)
     superviseWith(
         settings,
         linux.FindProgram("dbus-run-session"),
-        "dbus-run-session\0--\0" + linux.FindProgram("labwc") + "\0-s\0" + command + "\0",
+        "dbus-run-session\0--\0" + linux.FindProgram("sinty-compositor") + "\0-s\0" + command + "\0",
         runtime + "/labwc.log"
     )
 }

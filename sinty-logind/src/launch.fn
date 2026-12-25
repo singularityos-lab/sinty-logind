@@ -266,8 +266,8 @@ fn runCompositor() i32 {
     prepareSessionDirectory(&settings)
     const started = uptimeSeconds()
     var program = linux.NewProgram(
-        linux.FindProgram("labwc"),
-        "labwc\0-C\0" + config + "\0"
+        linux.FindProgram("sinty-compositor"),
+        "sinty-compositor\0-C\0" + config + "\0"
     )
     program.Environment = login.EnvironmentBlock(settings)
     program.Output = 1
