@@ -254,6 +254,7 @@ methods Service {
     }
 
     fn startInitial(&self) void {
+        self.greeting.started = linux.MonotonicMicroseconds()
         const user = text.Copy(self.greeting.config.InitialUser)
         const transaction = login.OpenTransaction(user)
         if !transaction.Started() {
@@ -278,8 +279,24 @@ methods Service {
         }
     }
 
-    // Starts the greeter, or what comes after it when it cannot start.
+    // Tells whether the initial session is the only one there is: the
+    // account of a trial has no password a greeter could take.
+    fn onlyInitial(self) bool {
+        self.greeting.config.HasInitial && self.greeting.config.InitialCommand != "" &&
+            sysfiles.Exists("/var/lib/sinty/.trial")
+    }
+
+    // Starts the greeter, or what comes after it when it cannot start; in a
+    // trial, the initial session again, at most every five seconds.
     fn loopGreeter(&self) void {
+        if self.onlyInitial() {
+            if linux.MonotonicMicroseconds() - self.greeting.started < 5000000 {
+                self.later(1000000, "greeter", "")
+                return
+            }
+            self.startInitial()
+            return
+        }
         self.greeting.started = linux.MonotonicMicroseconds()
         const failure = self.runGreeter()
         if failure != "" {
