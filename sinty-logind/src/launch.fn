@@ -169,6 +169,7 @@ fn prepareSessionDirectory(&settings sysfiles.Settings) void {
     if !sysfiles.MakeDirectories(directory) return
     discard linux.RemovePath(directory + "/rc.xml")
     discard linux.RemovePath(directory + "/menu.xml")
+    discard linux.RemovePath(directory + "/output.xml")
     const group = sysfiles.GroupID("singularity-session")
     if group < 0 return
     const owned = linux.ChangeOwner(directory, -1, group)

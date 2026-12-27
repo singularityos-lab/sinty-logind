@@ -146,6 +146,7 @@ fn runDesktop() i32 {
     }
     discard linux.RemovePath("/run/singularity/labwc-session/rc.xml")
     discard linux.RemovePath("/run/singularity/labwc-session/menu.xml")
+    discard linux.RemovePath("/run/singularity/labwc-session/output.xml")
     if sessionFile != "" {
         discard linux.RemovePath(sessionFile)
     }
