@@ -11,6 +11,19 @@ fn compositorSocket() String {
     "/run/singularity/wayland-0"
 }
 
+// Where the compositor writes the X11 display it serves.
+fn displayFile() String {
+    "/run/singularity/x11-display"
+}
+
+fn setDisplay(&settings sysfiles.Settings, path String) void {
+    if settings.Get("DISPLAY") != "" return
+    const display = sysfiles.ReadSettings(path).Get("DISPLAY")
+    if text.StartsWith(display, ":") {
+        settings.Set("DISPLAY", display)
+    }
+}
+
 fn selfPath() String {
     const found = linux.ReadLink("/proc/self/exe") else {
         return "/usr/libexec/sinty-logind"
@@ -121,6 +134,7 @@ fn sintyEnvironment(&settings sysfiles.Settings, log login.SessionLog) void {
         settings.Set("GSK_RENDERER", chosenRenderer(renderingMode(settings)))
     }
     guestCache(&settings, runtime)
+    setDisplay(&settings, displayFile())
 }
 
 fn runDesktop() i32 {

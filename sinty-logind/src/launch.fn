@@ -240,6 +240,8 @@ fn runCompositor() i32 {
     var settings = login.ProcessEnvironment()
     settings.Set("XDG_RUNTIME_DIR", runtime)
     settings.Unset("WAYLAND_DISPLAY")
+    settings.Set("LABWC_DISPLAY_FILE", displayFile())
+    settings.Set("WLR_XWAYLAND_GROUP", "singularity-session")
     login.ApplyLocale(&settings, log)
     login.SoftRenderBackstop(&settings, log)
     const softMark = runtime + "/render-software"
