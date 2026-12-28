@@ -150,6 +150,24 @@ fn enableControllers(directory String) void {
     }
 }
 
+// Gives the session, where the compositor and the shell run, ten times the
+// share of processor and disk an application has, and keeps a gigabyte of
+// its memory out of swap while others have some to give. The kernel honours
+// that only when the groups above ask for it too.
+fn favour(users String, slice String, scope String) void {
+    ask(users + "/memory.low", "1G")
+    ask(slice + "/memory.low", "1G")
+    ask(scope + "/memory.low", "1G")
+    ask(scope + "/cpu.weight", "1000")
+    ask(scope + "/io.weight", "default 1000")
+}
+
+fn ask(path String, value String) void {
+    if !sysfiles.Exists(path) return
+    // A session the kernel does not favour runs all the same.
+    discard sysfiles.Put(path, value)
+}
+
 fn makeGroup(directory String) String {
     const code = MakeDirectory(directory, 493)
     if code == 0 || code == 17 return ""
@@ -188,6 +206,7 @@ fn PrepareGroup(root String, user u32, group u32, id String) SessionGroup {
     enableControllers(root)
     enableControllers(users)
     enableControllers(slice)
+    favour(users, slice, scope)
     const delegated = texts.Fields("cgroup.procs cgroup.threads cgroup.subtree_control")
     var directories = texts.NewList()
     directories.Append(text.Copy(slice))
