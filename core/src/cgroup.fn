@@ -151,15 +151,29 @@ fn enableControllers(directory String) void {
 }
 
 // Gives the session, where the compositor and the shell run, ten times the
-// share of processor and disk an application has, and keeps a gigabyte of
-// its memory out of swap while others have some to give. The kernel honours
-// that only when the groups above ask for it too.
+// share of processor and disk an application has, and keeps an eighth of the
+// memory, a gigabyte at most, out of swap for it while others have some to
+// give. The kernel honours that only when the groups above ask for it too.
 fn favour(users String, slice String, scope String) void {
-    ask(users + "/memory.low", "1G")
-    ask(slice + "/memory.low", "1G")
-    ask(scope + "/memory.low", "1G")
+    const share = favouredShare(sysfiles.FirstLine("/proc/meminfo"))
+    ask(users + "/memory.low", share)
+    ask(slice + "/memory.low", share)
+    ask(scope + "/memory.low", share)
     ask(scope + "/cpu.weight", "1000")
     ask(scope + "/io.weight", "default 1000")
+}
+
+// Returns the bytes kept for a session, from the first line of
+// `/proc/meminfo`, which tells the whole memory in kibibytes.
+fn favouredShare(line String) String {
+    const fields = texts.Fields(line)
+    if fields.Len() < 2 return "0"
+    const total = parse.U64(fields.At(1)) else {
+        return "0"
+    }
+    const part = total * 128
+    if part > 1073741824 return "1073741824"
+    format.U64(part)
 }
 
 fn ask(path String, value String) void {

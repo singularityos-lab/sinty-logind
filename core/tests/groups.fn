@@ -175,3 +175,9 @@ test "users are found with their groups, home and shell" {
     expect(!LookupUser(base, "big").Found && !LookupUser(base, "").Found)
     expect(!LookupUser(base, "nobody").Found && !LookupUser(base + "/none", "mirko").Found)
 }
+
+test "a session is favoured with an eighth of the memory, a gigabyte at most" {
+    expect(favouredShare("MemTotal:        4020000 kB") == "514560000")
+    expect(favouredShare("MemTotal:       32600000 kB") == "1073741824")
+    expect(favouredShare("") == "0")
+}
